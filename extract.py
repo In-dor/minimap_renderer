@@ -22,7 +22,6 @@ UNPACK_LIST = (
     "gui/ship_bars/*",
     "gui/ships_silhouettes/*",
     "gui/consumables/consumable_*_*.png",
-    "gui/ship_bars/*",
     "gui/service_kit/building_icons/*",
     "gui/battle_hud/icon_frag/*",
 )
@@ -41,7 +40,7 @@ def main(bin_num):
     subprocess.run(["wowsunpack.exe", "-x", idx_path,
                     "-p", pkg_path,
                     "-o", OUTPUT_NAME,
-                    *include, *exclude])
+                    *include, *exclude], check=True)
 
     texts_src = fr"{bin_path}\res\texts"
     texts_dest = fr"{OUTPUT_NAME}\texts"

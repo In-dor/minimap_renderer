@@ -225,6 +225,8 @@ def update_replay_unpack(wows_path, version_normalized):
         return
 
     last_version = versions[-1]
+    if last_version == version_normalized and len(versions) > 1:
+        last_version = versions[-2]
     logger.info(f"Detected previous version: {last_version}")
 
     if os.path.exists(new_version_path):
@@ -235,12 +237,13 @@ def update_replay_unpack(wows_path, version_normalized):
         os.makedirs(new_version_path)
 
     # Copy Python files (.py) from previous version
-    last_version_path = os.path.join(base_path, last_version)
-    for file in os.listdir(last_version_path):
-        if file.endswith(".py"):
-            src_file = os.path.join(last_version_path, file)
-            dst_file = os.path.join(new_version_path, file)
-            shutil.copy2(src_file, dst_file)
+    if last_version != version_normalized:
+        last_version_path = os.path.join(base_path, last_version)
+        for file in os.listdir(last_version_path):
+            if file.endswith(".py"):
+                src_file = os.path.join(last_version_path, file)
+                dst_file = os.path.join(new_version_path, file)
+                shutil.copy2(src_file, dst_file)
 
     # Copy extracted scripts
     extract_scripts = os.path.join(wows_path, "res_extract", "scripts")
@@ -364,13 +367,15 @@ def main():
     logger.info(f"Game path: {wows_path}")
 
     check_files(wows_path)
-    execute_extraction(wows_path)
-    move_resources(wows_path)
-    update_maps(wows_path)
-    update_replay_unpack(wows_path, version_normalized)
-    run_generators()
-    update_renderer(version_normalized)
-    clean_up(wows_path)
+    try:
+        execute_extraction(wows_path)
+        move_resources(wows_path)
+        update_maps(wows_path)
+        update_replay_unpack(wows_path, version_normalized)
+        run_generators()
+        update_renderer(version_normalized)
+    finally:
+        clean_up(wows_path)
 
     logger.info("All update tasks completed!")
 

@@ -588,19 +588,15 @@ class BattleController(IBattleController):
     def _on_consumable_used(self, entity: Entity, *args, **kwargs):
         consumableType = kwargs.get("consumableType")
         if consumableType is None and "consumableUsageParams" in kwargs:
-            slot_idx = (
-                kwargs["consumableUsageParams"][0]
-                if isinstance(kwargs["consumableUsageParams"], bytes)
-                else 0
-            )
-            try:
-                vehicle = self._dict_vehicle[entity.id]
-                cids = list(vehicle.consumables_state.keys())
-                if slot_idx < len(cids):
-                    consumableType = cids[slot_idx]
-                else:
-                    consumableType = 0
-            except (KeyError, AttributeError):
+            usage_params = kwargs["consumableUsageParams"]
+            if isinstance(usage_params, (bytes, bytearray)) and len(usage_params) >= 2:
+                # Wire format: [tag, consumable_id, ...]
+                # tag=0x01 (2 bytes) for self consumables,
+                # tag=0x03 (11 bytes) for targeted support consumables.
+                consumableType = usage_params[1]
+            elif isinstance(usage_params, (bytes, bytearray)) and len(usage_params) == 1:
+                consumableType = usage_params[0]
+            else:
                 consumableType = 0
         elif consumableType is None:
             consumableType = 0

@@ -12,7 +12,7 @@ logging.basicConfig(level=logging.INFO,
 
 LOGGER = logging.getLogger("spaces")
 
-BLACKLIST = ["shipyard_", "spaces", "dock", "exterior"]
+BLACKLIST = ["shipyard_", "spaces", "dock", "exterior", "__pycache__"]
 WHITELIST = ["space.settings", "minimap.png",
              "minimap_water.png", "__init__.py"]
 
@@ -60,6 +60,7 @@ if __name__ == "__main__":
 
         if any([True for word in BLACKLIST if word in base_dir.lower()]):
             if base_dir != "spaces":
+                dirs[:] = []
                 try:
                     if os.path.exists(root):
                         shutil.rmtree(root)
@@ -67,6 +68,8 @@ if __name__ == "__main__":
                 except OSError:
                     LOGGER.info(f"Error at removing dir {root}")
             continue
+
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
 
         to_remove = [os.path.join(root, file)
                      for file in files if file not in WHITELIST]

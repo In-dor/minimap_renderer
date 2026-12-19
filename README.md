@@ -8,7 +8,7 @@
 
 [![Tests](https://github.com/In-dor/minimap_renderer/actions/workflows/tests.yml/badge.svg)](https://github.com/In-dor/minimap_renderer/actions/workflows/tests.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Game Version](https://img.shields.io/badge/WoWS-≤%2015.10.0-00B4D8)](https://github.com/In-dor/minimap_renderer)
+[![Game Version](https://img.shields.io/badge/WoWS-≤%2015.11.0-00B4D8)](https://github.com/In-dor/minimap_renderer)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-2E7D32.svg)](LICENSE)
 [![Maintained](https://img.shields.io/badge/状态-持续维护-00A86B.svg)](https://github.com/In-dor/minimap_renderer)
 
@@ -251,8 +251,8 @@ with open("team_alpha.wowsreplay", "rb") as f1, open("team_bravo.wowsreplay", "r
 
 ## 版本兼容性与问题反馈
 
-- **支持最新版本**：当前已持续跟进并完整支持至《战舰世界》**`15.10.0`** 版本。
-- **广泛历史回放兼容**：内置覆盖 **`0.11.6` ~ `15.10.0`** 的多版本解析定义与 40+ 个高分缩放适配图层，并兼容随机战、排位战、军团战、对决、联合人机、飞艇护航、军备竞赛及行动模式（Operations）等特殊对局与专属消耗品。对于缺少 `Packet 0x22` 结算包的早期历史回放（如 `0.11.x` ~ `12.5`）或中途退出的未完结回放，战报生成器会自动启用流式伤害与击杀补偿推算布局。
+- **支持最新版本**：当前已持续跟进并完整支持至《战舰世界》**`15.11.0`** 版本。
+- **广泛历史回放兼容**：内置覆盖 **`0.11.6` ~ `15.11.0`** 的多版本解析定义与 40+ 个高分缩放适配图层，并兼容随机战、排位战、军团战、对决、联合人机、飞艇护航、军备竞赛及行动模式（Operations）等特殊对局与专属消耗品。对于缺少 `Packet 0x22` 结算包的早期历史回放（如 `0.11.x` ~ `12.5`）或中途退出的未完结回放，战报生成器会自动启用流式伤害与击杀补偿推算布局。
 - 由于新游戏版本更新可能调整底层网络实体协议，尚未适配的未来版本回放可能无法立即解析。
 
 如遇解析报错或显示异常，欢迎提交 [Issue](https://github.com/In-dor/minimap_renderer/issues) 并附上：

@@ -278,7 +278,7 @@ def run_generators():
         sys.exit(1)
 
 
-def update_renderer(version_normalized, wows_path=None):
+def update_renderer(version_normalized):
     """
     更新 src/renderer
     1. 创建新版本资源目录
@@ -323,26 +323,6 @@ def update_renderer(version_normalized, wows_path=None):
     shutil.copytree(maps_spaces_dir, renderer_spaces_dir)
     logger.info("全局 spaces 更新完成")
 
-    extract_root = os.path.join(wows_path, "res_extract") if wows_path else "res_extract"
-    # Also need to get gui/ship_bars and update global resources
-    ship_bars_src = os.path.join(extract_root, "gui", "ship_bars")
-    ship_bars_dst = os.path.join("src", "renderer", "resources", "ship_bars")
-    
-    if os.path.exists(ship_bars_src):
-        if not os.path.exists(ship_bars_dst):
-            os.makedirs(ship_bars_dst)
-        for root, _, files in os.walk(ship_bars_src):
-            rel_path = os.path.relpath(root, ship_bars_src)
-            target_dir = os.path.join(ship_bars_dst, rel_path)
-            if not os.path.exists(target_dir):
-                os.makedirs(target_dir)
-            for file in files:
-                src_file = os.path.join(root, file)
-                dst_file = os.path.join(target_dir, file)
-                shutil.copy2(src_file, dst_file)
-        logger.info(f"Updated ship bars in {ship_bars_dst}")
-    else:
-        logger.warning(f"Ship bars source not found: {ship_bars_src}")
 
 def clean_up(wows_path):
     """
@@ -381,13 +361,15 @@ def main():
     logger.info(f"游戏路径: {wows_path}")
 
     check_files(wows_path)
-    execute_extraction(wows_path)
-    move_resources(wows_path)
-    update_maps(wows_path)
-    update_replay_unpack(wows_path, version_normalized)
-    run_generators()
-    update_renderer(version_normalized, wows_path)
-    clean_up(wows_path)
+    try:
+        execute_extraction(wows_path)
+        move_resources(wows_path)
+        update_maps(wows_path)
+        update_replay_unpack(wows_path, version_normalized)
+        run_generators()
+        update_renderer(version_normalized)
+    finally:
+        clean_up(wows_path)
 
     logger.info("所有更新任务已完成！")
 

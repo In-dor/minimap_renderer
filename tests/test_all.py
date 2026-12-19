@@ -54,6 +54,7 @@ from src.replay_parser import ReplayParser
         "replays/1580.wowsreplay",
         "replays/1590.wowsreplay",
         "replays/1510.wowsreplay",
+        "replays/1511.wowsreplay",
         "replays/languages.wowsreplay",
     ],
 )

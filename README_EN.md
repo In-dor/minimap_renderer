@@ -8,7 +8,7 @@
 
 [![Tests](https://github.com/In-dor/minimap_renderer/actions/workflows/tests.yml/badge.svg)](https://github.com/In-dor/minimap_renderer/actions/workflows/tests.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Game Version](https://img.shields.io/badge/WoWS-≤%2015.10.0-00B4D8)](https://github.com/In-dor/minimap_renderer)
+[![Game Version](https://img.shields.io/badge/WoWS-≤%2015.11.0-00B4D8)](https://github.com/In-dor/minimap_renderer)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-2E7D32.svg)](LICENSE)
 [![Maintained](https://img.shields.io/badge/status-maintained-00A86B.svg)](https://github.com/In-dor/minimap_renderer)
 
@@ -251,8 +251,8 @@ with open("team_alpha.wowsreplay", "rb") as f1, open("team_bravo.wowsreplay", "r
 
 ## Compatibility & Issue Reporting
 
-- **Latest Client Support**: Actively maintained up to *World of Warships* **`15.10.0`**.
-- **Broad Legacy & Mode Coverage**: Ships with versioned packet definitions and 40+ high-DPI-adapted rendering layers spanning **`0.11.6` through `15.10.0`**, supporting Random, Ranked, Clan, Brawl, Co-op, Airship Escort, Arms Race, and PvE Operations (including Operation-specific consumables). For older historical replays (`0.11.x` ~ `12.5`) or incomplete matches without `Packet 0x22`, the battle report automatically falls back to stream-reconstructed damage and frag tracking.
+- **Latest Client Support**: Actively maintained up to *World of Warships* **`15.11.0`**.
+- **Broad Legacy & Mode Coverage**: Ships with versioned packet definitions and 40+ high-DPI-adapted rendering layers spanning **`0.11.6` through `15.11.0`**, supporting Random, Ranked, Clan, Brawl, Co-op, Airship Escort, Arms Race, and PvE Operations (including Operation-specific consumables). For older historical replays (`0.11.x` ~ `12.5`) or incomplete matches without `Packet 0x22`, the battle report automatically falls back to stream-reconstructed damage and frag tracking.
 - Because future game patches can alter entity definitions or network packet layouts, replays from unadapted newer versions may require an update before parsing cleanly.
 
 When opening an [Issue](https://github.com/In-dor/minimap_renderer/issues), please include:

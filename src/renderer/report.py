@@ -8,6 +8,7 @@ team HP timeline, and adaptive multi-line match communications log.
 from __future__ import annotations
 
 from functools import lru_cache
+import inspect
 from io import BytesIO
 import json
 import math
@@ -60,6 +61,7 @@ MAP_NAMES: dict[str, str] = {
     "54_Faroe": "法罗群岛",
     "55_Seychelles": "塞舌尔",
     "56_AngelWings": "落日群岛",
+    "57_RioDeJaneiro": "掠夺者海湾",
     "58_RidgeNew": "山脉",
     "e02_Halloween_2017": "巨龙海湾 (万圣节)",
     "e04_Halloween_2018": "渡鸦海湾 (万圣节)",
@@ -87,8 +89,10 @@ SCENARIO_NAMES: dict[str, str] = {
     "domination": "占领模式",
     "domination_2point": "双点占领",
     "domination_3point": "三点占领",
+    "domination_3point_coop": "三点占领 (人机)",
     "domination_3point_revised": "三点占领 (改版)",
     "domination_4point": "四点占领",
+    "domination_localweather_3point": "暴风三点占领",
     "domination_localweather_3points": "暴风三点占领",
     "domination_special_respawns": "重生占领模式",
     "domination_tournament_3point": "锦标赛三点占领",
@@ -164,6 +168,7 @@ ACHIEVEMENT_NAMES: dict[str, str] = {
     "BROTHERS_IN_ARMS": "兄弟连",
     "CLASSDESTROY_SQUAD": "协同歼灭",
     "CLEAR_SKY": "晴空万里",
+    "COMBAT_RECON": "侦察尖兵",
     "CONFEDERATE": "联盟支持",
     "CONTRIBUTOR": "重大贡献",
     "DECISIVE_CONTRIBUTION": "决定性贡献",
@@ -183,6 +188,7 @@ ACHIEVEMENT_NAMES: dict[str, str] = {
     "MAIN_CALIBER": "大口径",
     "MAIN_CALIBER_SQUAD": "分队大口径",
     "MESSENGER": "信使",
+    "RETRIBUTION": "轻伤不下火线！",
     "SOLO_WARRIOR": "孤胆英雄",
     "SUPPORT": "联合火力",
     "SUPPORT_SQUAD": "支援协作",
@@ -213,6 +219,7 @@ WEAPON_CATEGORY_MAP: dict[int, str] = {
     58: "深弹",
     70: "水雷",
     10: "撞击",
+    18: "撞击",
     83: "导弹",
 }
 
@@ -1486,6 +1493,110 @@ def parse_replay_report(
     }
 
 
+_ROUNDED_RECT_SUPPORTS_CORNERS: bool = (
+    "corners" in inspect.signature(ImageDraw.ImageDraw.rounded_rectangle).parameters
+)
+
+
+def _draw_rounded_rectangle(
+    draw: ImageDraw.ImageDraw,
+    xy,
+    radius: int = 0,
+    fill=None,
+    outline=None,
+    width: int = 1,
+    corners: Optional[tuple[bool, bool, bool, bool]] = None,
+) -> None:
+    """Draws a rounded rectangle compatible with both Pillow 9.2+ and Pillow 10+."""
+    if corners is None or all(corners):
+        draw.rounded_rectangle(
+            xy, radius=radius, fill=fill, outline=outline, width=width
+        )
+        return
+
+    if _ROUNDED_RECT_SUPPORTS_CORNERS:
+        draw.rounded_rectangle(
+            xy,
+            radius=radius,
+            fill=fill,
+            outline=outline,
+            width=width,
+            corners=corners,
+        )
+        return
+
+    if isinstance(xy[0], (list, tuple)):
+        (x0, y0), (x1, y1) = xy
+    else:
+        x0, y0, x1, y1 = xy
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+
+    tl, tr, br, bl = corners
+    d = min(int(round(radius * 2)), x1 - x0, y1 - y0)
+    if d <= 0 or not any(corners):
+        draw.rectangle((x0, y0, x1, y1), fill=fill, outline=outline, width=width)
+        return
+
+    r = d // 2
+
+    if fill is not None:
+        if tl:
+            draw.pieslice((x0, y0, x0 + d, y0 + d), 180, 270, fill=fill)
+        else:
+            draw.rectangle((x0, y0, x0 + r, y0 + r), fill=fill)
+        if tr:
+            draw.pieslice((x1 - d, y0, x1, y0 + d), 270, 360, fill=fill)
+        else:
+            draw.rectangle((x1 - r, y0, x1, y0 + r), fill=fill)
+        if br:
+            draw.pieslice((x1 - d, y1 - d, x1, y1), 0, 90, fill=fill)
+        else:
+            draw.rectangle((x1 - r, y1 - r, x1, y1), fill=fill)
+        if bl:
+            draw.pieslice((x0, y1 - d, x0 + d, y1), 90, 180, fill=fill)
+        else:
+            draw.rectangle((x0, y1 - r, x0 + r, y1), fill=fill)
+
+        if x0 + r + 1 <= x1 - r - 1:
+            draw.rectangle((x0 + r + 1, y0, x1 - r - 1, y0 + r), fill=fill)
+            draw.rectangle((x0 + r + 1, y1 - r, x1 - r - 1, y1), fill=fill)
+        if y0 + r + 1 <= y1 - r - 1:
+            draw.rectangle((x0, y0 + r + 1, x1, y1 - r - 1), fill=fill)
+
+    if outline is not None and width > 0:
+        if tl:
+            draw.arc((x0, y0, x0 + d, y0 + d), 180, 270, fill=outline, width=width)
+        if tr:
+            draw.arc((x1 - d, y0, x1, y0 + d), 270, 360, fill=outline, width=width)
+        if br:
+            draw.arc((x1 - d, y1 - d, x1, y1), 0, 90, fill=outline, width=width)
+        if bl:
+            draw.arc((x0, y1 - d, x0 + d, y1), 90, 180, fill=outline, width=width)
+
+        tx0 = (x0 + r + 1) if tl else x0
+        tx1 = (x1 - r - 1) if tr else x1
+        if tx0 <= tx1:
+            draw.rectangle((tx0, y0, tx1, y0 + width - 1), fill=outline)
+
+        bx0 = (x0 + r + 1) if bl else x0
+        bx1 = (x1 - r - 1) if br else x1
+        if bx0 <= bx1:
+            draw.rectangle((bx0, y1 - width + 1, bx1, y1), fill=outline)
+
+        ly0 = (y0 + r + 1) if tl else y0
+        ly1 = (y1 - r - 1) if bl else y1
+        if ly0 <= ly1:
+            draw.rectangle((x0, ly0, x0 + width - 1, ly1), fill=outline)
+
+        ry0 = (y0 + r + 1) if tr else y0
+        ry1 = (y1 - r - 1) if br else y1
+        if ry0 <= ry1:
+            draw.rectangle((x1 - width + 1, ry0, x1, ry1), fill=outline)
+
+
 def draw_rounded_rect(
     draw: ImageDraw.Draw,
     xy,
@@ -1495,11 +1606,16 @@ def draw_rounded_rect(
     width=1,
     corners=None,
 ):
-    """Draws a rounded rectangle (supports Pillow 11 corners tuple)."""
-    kwargs: dict[str, Any] = {"radius": radius, "fill": fill, "outline": outline, "width": width}
-    if corners is not None:
-        kwargs["corners"] = corners
-    draw.rounded_rectangle(xy, **kwargs)
+    """Draws a rounded rectangle (compatible with Pillow 9.2+ and Pillow 10+ corners tuple)."""
+    _draw_rounded_rectangle(
+        draw,
+        xy,
+        radius=radius,
+        fill=fill,
+        outline=outline,
+        width=width,
+        corners=corners,
+    )
 
 
 def draw_rounded_rect_aa(
@@ -1520,15 +1636,15 @@ def draw_rounded_rect_aa(
     scale = 2
     overlay = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    kwargs: dict[str, Any] = {
-        "radius": max(0, radius * scale),
-        "fill": fill,
-        "outline": outline,
-        "width": max(1, width * scale) if outline else 0,
-    }
-    if corners is not None:
-        kwargs["corners"] = corners
-    odraw.rounded_rectangle((0, 0, w * scale - 1, h * scale - 1), **kwargs)
+    _draw_rounded_rectangle(
+        odraw,
+        (0, 0, w * scale - 1, h * scale - 1),
+        radius=max(0, radius * scale),
+        fill=fill,
+        outline=outline,
+        width=max(1, width * scale) if outline else 0,
+        corners=corners,
+    )
     aa = overlay.resize((w, h), Image.Resampling.LANCZOS)
     base_img.alpha_composite(aa, (x0, y0))
 
@@ -1649,7 +1765,7 @@ def _render_tactical_minimap_card(
     tactical = data.get("tactical", {})
     map_manifest = tactical.get("map_manifest")
     map_code = data.get("map_code", "")
-    game_version = data.get("game_version", "15_10_0")
+    game_version = data.get("game_version", "15_11_0")
 
     # 1. Load minimap_water + minimap land, or graceful ocean grid fallback
     map_canvas = None
@@ -2258,7 +2374,8 @@ def _render_chat_card(
                 outline=(36, 52, 72, 255),
                 width=1,
             )
-            draw.rounded_rectangle(
+            _draw_rounded_rectangle(
+                draw,
                 (start_cx, cur_y, start_cx + 5, cur_y + bh),
                 radius=6,
                 fill=accent_col,

@@ -237,6 +237,7 @@ MAP_NAMES = {
     "54_Faroe": "Faroe Islands",
     "55_Seychelles": "Seychelles",
     "56_AngelWings": "Northern Waters",
+    "57_RioDeJaneiro": "Raider's Bay",
     "58_RidgeNew": "Mountain Range",
     "e01_Jacuzzi": "Bathtub Battle",
     "e02_Halloween_2017": "Transylvania",

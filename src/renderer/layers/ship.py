@@ -33,17 +33,22 @@ MIN_VIEW_DISTANCES = {
 
 
 UNKNOWN_CONSUMABLE_INDEX_BY_ID: dict[int, str] = {
-    # 15.2 replay may emit aid=42 for submarine state consumable,
-    # while abilities.json has no id_to_index entry for 42.
-    42: "PCY042_SubmarineFourthState",
-    # 15.7 行动模式 (WW2_OP1 等) 会给舰船额外配置消耗品槽位,
-    # 这些槽位不在 GameParams 的 ShipAbilities 中, 但 typeId 全局一致.
-    36: "PCY046_FastDeepRudders",
+    # 15.0..15.10 的 abilities.json 使用了偏移前的旧 ConsumableIDsMap,
+    # 实际回放事件中 ID>=30 整体 +1, 以及支援战列舰专属消耗品 60/61/62.
+    # 当旧版 abilities.json 查不到对应 id_to_index 时按全局 typeId 回退.
+    31: "PCY080_AirstrikeCountermeasures",
+    36: "PCY045_Hydrophone",
+    37: "PCY046_FastDeepRudders",
+    38: "PCY047_SubmarineEnergyFreeze",
+    42: "PCY048_SubmarineLocator",
+    60: "PCY084_SupportHealConsumableReload",
+    61: "PCY082_SupportMG",
+    62: "PCY083_SupportAux",
 }
 
 # 已知类型但游戏未提供图标的 typeId:
 # 渲染时跳过且不告警 (避免对行动模式临时消耗品刷警告).
-KNOWN_NO_ICON_CONSUMABLE_IDS: set[int] = {38}
+KNOWN_NO_ICON_CONSUMABLE_IDS: set[int] = set()
 
 
 class LayerShipBase(LayerBase):
