@@ -6,7 +6,6 @@ from PIL import Image, ImageColor, ImageDraw
 from renderer.base import LayerBase
 from renderer.const import COLORS_NORMAL
 from renderer.render import Renderer
-from renderer.utils import flip_y, getEquidistantPoints
 
 from ..data import ReplayData
 
@@ -67,31 +66,35 @@ class LayerShotBase(LayerBase):
         self._hits: set[int] = set()
         self._projectile_phase: dict[int, float] = {}
 
-    def draw(self, game_time: int, image: Image.Image):
-        """Draws artillery shells onto the minimap image."""
-        events = self._replay_data.events
-
-        if not events[game_time].evt_shot and not self._projectiles:
-            return
-
-        for shot in events[game_time].evt_shot:
+    def _ingest_shots(
+        self,
+        evt_shots,
+        *,
+        game_time: Optional[int] = None,
+        target_start_time: Optional[int] = None,
+    ) -> None:
+        get_scaled = self._renderer.get_scaled
+        for shot in evt_shots:
             parts = max(1, int(shot.t_time))
-            pts = list(
-                getEquidistantPoints(
-                    flip_y(shot.origin),
-                    flip_y(shot.destination),
-                    parts,
-                )
-            )
-            if len(pts) < 2:
+            if (
+                target_start_time is not None
+                and isinstance(game_time, int)
+                and game_time + parts <= target_start_time
+            ):
                 continue
 
-            p = self._projectiles.setdefault(shot.shot_id, deque())
-            prev_x, prev_y = self._renderer.get_scaled(pts[0], False)
+            ox, oy = float(shot.origin[0]), float(-shot.origin[1])
+            dx = (float(shot.destination[0]) - ox) / parts
+            dy = (float(-shot.destination[1]) - oy) / parts
 
-            # Skip pts[0] so we never emit a zero-length (origin, origin) first segment.
-            for x, y in pts[1:]:
-                sx, sy = self._renderer.get_scaled((x, y), False)
+            p = self._projectiles.setdefault(shot.shot_id, deque())
+            prev_x, prev_y = get_scaled((round(ox), round(oy)), False)
+
+            # Skip index 0 so we never emit a zero-length (origin, origin) first segment.
+            for idx in range(1, parts + 1):
+                sx, sy = get_scaled(
+                    (round(ox + dx * idx), round(oy + dy * idx)), False
+                )
                 p.append(
                     (
                         shot.owner_id,
@@ -104,7 +107,9 @@ class LayerShotBase(LayerBase):
                 )
                 prev_x, prev_y = sx, sy
 
+    def _advance_projectiles(self, dt: float, *, collect: bool) -> list:
         projectiles = []
+        step = float(dt)
 
         for sid in list(self._projectiles):
             path = self._projectiles.get(sid)
@@ -115,21 +120,23 @@ class LayerShotBase(LayerBase):
 
             # Final segment: render once and expire immediately (no 1-second impact freeze).
             if len(path) == 1:
-                projectiles.append(path[0])
+                if collect:
+                    projectiles.append(path[0])
                 self._projectiles.pop(sid, None)
                 self._projectile_phase.pop(sid, None)
                 continue
 
             phase = self._projectile_phase.get(sid, 0.0)
-            current = path[0]
-            following = path[1]
-            projectile = current[:2] + tuple(
-                a + (b - a) * phase
-                for a, b in zip(current[2:], following[2:])
-            )
-            projectiles.append(projectile)
+            if collect:
+                current = path[0]
+                following = path[1]
+                projectile = current[:2] + tuple(
+                    a + (b - a) * phase
+                    for a, b in zip(current[2:], following[2:])
+                )
+                projectiles.append(projectile)
 
-            phase += self._renderer.frame_delta
+            phase += step
             while phase >= 1.0 and path:
                 path.popleft()
                 phase -= 1.0
@@ -138,6 +145,44 @@ class LayerShotBase(LayerBase):
                 self._projectile_phase.pop(sid, None)
             else:
                 self._projectile_phase[sid] = phase
+
+        return projectiles
+
+    def advance_state(
+        self,
+        game_time: int,
+        dt: float = 1.0,
+        *,
+        target_start_time: Optional[int] = None,
+    ) -> None:
+        """Pure-state fast-forward advancing active shot deques with zero PIL allocation."""
+        evt = self._replay_data.events.get(game_time)
+        if evt is None:
+            return
+        if not evt.evt_shot and not self._projectiles:
+            return
+        if evt.evt_shot:
+            self._ingest_shots(
+                evt.evt_shot,
+                game_time=game_time,
+                target_start_time=target_start_time,
+            )
+        if self._projectiles:
+            self._advance_projectiles(dt, collect=False)
+
+    def draw(self, game_time: int, image: Image.Image):
+        """Draws artillery shells onto the minimap image."""
+        events = self._replay_data.events
+
+        if not events[game_time].evt_shot and not self._projectiles:
+            return
+
+        if events[game_time].evt_shot:
+            self._ingest_shots(events[game_time].evt_shot)
+
+        projectiles = self._advance_projectiles(
+            self._renderer.frame_delta, collect=True
+        )
 
         projectiles.sort(
             key=lambda o: str(self._projectiles_data.get(o[1], "")),

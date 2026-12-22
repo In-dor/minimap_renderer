@@ -1,6 +1,7 @@
 from typing import Optional, Union
 
 from PIL import Image, ImageDraw
+from renderer import i18n
 from renderer.base import LayerBase
 from renderer.const import (
     COLORS_NORMAL,
@@ -10,13 +11,11 @@ from renderer.const import (
 from renderer.data import Frag, ReplayData
 from renderer.render import Renderer
 
+_MAX_STORED_FRAGS = 64
+
 
 class LayerFragBase(LayerBase):
-    """The class for handling frag logs.
-
-    Args:
-        LayerBase (_type_): _description_
-    """
+    """Handles kill feed logs with unified Anonymizer, 4-lang localization, and fast-forward."""
 
     def __init__(
         self, renderer: Renderer, replay_data: Optional[ReplayData] = None
@@ -25,7 +24,13 @@ class LayerFragBase(LayerBase):
         self._replay_data = (
             replay_data if replay_data else self._renderer.replay_data
         )
-        self._font = self._renderer.resman.load_default_font(size=12)
+        self._lang = i18n.normalize_lang(
+            getattr(renderer, "lang", "en"), default="en"
+        )
+        self._font = self._renderer.resman.load_font_for_lang(
+            self._lang, size=12
+        )
+        self._fort_label = i18n.t("common.fort", self._lang)
         self._frags: list[Frag] = []
         self._ships = self._renderer.resman.load_json("ships.json")
         self._players = self._replay_data.player_info
@@ -68,16 +73,37 @@ class LayerFragBase(LayerBase):
             max(1, self._renderer.px(516)),
         )
 
-    def draw(self, game_time: int, image: Image.Image):
-        """Draws the frags on the image.
+    def advance_state(self, game_time: int, dt: float = 1.0) -> None:
+        """Pure-state fast-forward appending frag records with zero PIL allocation."""
+        evt = self._replay_data.events.get(game_time)
+        if evt is not None and evt.evt_frag:
+            self._frags.extend(evt.evt_frag)
+            if len(self._frags) > _MAX_STORED_FRAGS:
+                self._frags = self._frags[-_MAX_STORED_FRAGS:]
 
-        Args:
-            game_time (int): The game time.
-            image (Image.Image): The image where the logs will be drawn into.
-        """
+    def _display_player(self, info, is_building: bool) -> tuple[str, str]:
+        if is_building:
+            return self._fort_label, ""
+        anonymizer = getattr(self._renderer, "anonymizer", None)
+        if anonymizer is not None:
+            return (
+                anonymizer.name_for_player(info),
+                anonymizer.clan_tag_for_player(info),
+            )
+        if getattr(self._renderer, "anon", False):
+            usernames = getattr(self._renderer, "usernames", {})
+            name = usernames.get(info.id, info.name)
+            ctag = "#" * len(info.clan_tag) if info.clan_tag else ""
+            return name, ctag
+        return info.name, info.clan_tag
+
+    def draw(self, game_time: int, image: Image.Image):
+        """Draws the frags on the image."""
         evt_flag = self._replay_data.events[game_time].evt_frag
         if evt_flag:
             self._frags.extend(evt_flag)
+            if len(self._frags) > _MAX_STORED_FRAGS:
+                self._frags = self._frags[-_MAX_STORED_FRAGS:]
 
         if not self._frags:
             return
@@ -95,7 +121,6 @@ class LayerFragBase(LayerBase):
 
         panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
         y_pos = bottom_chat if enable_chat else bottom_no_chat
-        usernames = getattr(self._renderer, "usernames", {})
 
         for frag in reversed(self._frags[-5:]):
             is_fragger_building = False
@@ -120,33 +145,12 @@ class LayerFragBase(LayerBase):
                 [frag_fname, "frags.png"], path="frag_icons"
             )
 
-            if is_fragger_building:
-                fr_name = "FORT"
-                fr_ctag = ""
-            elif self._renderer.anon:
-                fr_name = usernames.get(fragger_info.id, fragger_info.name)
-                fr_ctag = (
-                    "#" * len(fragger_info.clan_tag)
-                    if fragger_info.clan_tag
-                    else ""
-                )
-            else:
-                fr_name = fragger_info.name
-                fr_ctag = fragger_info.clan_tag
-
-            if is_killed_building:
-                kd_name = "FORT"
-                kd_ctag = ""
-            elif self._renderer.anon:
-                kd_name = usernames.get(killed_info.id, killed_info.name)
-                kd_ctag = (
-                    "#" * len(killed_info.clan_tag)
-                    if killed_info.clan_tag
-                    else ""
-                )
-            else:
-                kd_name = killed_info.name
-                kd_ctag = killed_info.clan_tag
+            fr_name, fr_ctag = self._display_player(
+                fragger_info, is_fragger_building
+            )
+            kd_name, kd_ctag = self._display_player(
+                killed_info, is_killed_building
+            )
 
             f_ship = self._ships.get(fragger_info.ship_params_id)
             if f_ship is not None:
@@ -286,20 +290,21 @@ class LayerFragBase(LayerBase):
             return icon.resize((nw, nh), Image.Resampling.LANCZOS)
         return icon
 
+    def _font_for_text(self, text: str):
+        # Use script detection for mixed nicknames/ship names, falling back to UI lang font
+        spec = self._renderer.resman.select_font_filename_for_text(text)
+        if spec == "warhelios_bold.ttf" and self._lang != "en":
+            return self._renderer.resman.load_font_for_lang(
+                self._lang, size=12
+            )
+        return self._renderer.resman.load_font_with_text(text, size=12)
+
     def build(
         self,
         line: list[Union[int, str, Image.Image]],
         max_w: Optional[int] = None,
     ):
-        """Builds the line or loads it from the cache.
-
-        Args:
-            line (list[Union[int, str, Image.Image]]): The line.
-            max_w (Optional[int]): Maximum horizontal width in pixels.
-
-        Returns:
-            _type_: The image of the line.
-        """
+        """Builds the line or loads it from the cache."""
         if max_w is None:
             layout = getattr(self._renderer, "layout", None)
             max_w = (
@@ -316,7 +321,7 @@ class LayerFragBase(LayerBase):
             part = parts.setdefault(idx, [])
             match el:
                 case (a, b) if isinstance(a, str) and isinstance(b, str):
-                    font = self._renderer.resman.load_font_with_text(a, size=12)
+                    font = self._font_for_text(a)
                     bbox = font.getbbox(a)
                     str_w = bbox[2] - bbox[0]
                     total_width += str_w
@@ -360,7 +365,7 @@ class LayerFragBase(LayerBase):
         for el in part:
             match el:
                 case (a, b) if isinstance(a, str) and isinstance(b, str):
-                    font = self._renderer.resman.load_font_with_text(a, size=12)
+                    font = self._font_for_text(a)
                     bbox = font.getbbox(a)
                     str_w = bbox[2] - bbox[0]
                     str_h = bbox[3] - bbox[1]

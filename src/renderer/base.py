@@ -108,6 +108,14 @@ class LayerBase(ABC):
             )
         return load_image_fallback(resman, candidates, path=path, **kw)
 
+    def advance_state(self, game_time: int, dt: float = 1.0) -> None:
+        """Pure-state fast-forward hook called for timestamps before ``start_time``.
+
+        Stateful layers override this to advance internal data structures
+        without allocating PIL images or drawing pixels.
+        """
+        return None
+
     @abstractmethod
     def draw(self, game_time: int, arg: Image.Image | ImageDraw.ImageDraw):
         """_summary_

@@ -1,5 +1,8 @@
-from json import JSONDecodeError
+from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
+from importlib import import_module
+from json import JSONDecodeError
 from math import ceil, floor
 import os
 from queue import Empty, Full, LifoQueue, Queue
@@ -8,30 +11,79 @@ import subprocess
 import sys
 from threading import Event, Thread
 from typing import Any, Callable, Optional, Type, Union
-from importlib import import_module
-from renderer.base import LayerBase, load_image_fallback
 
+from PIL import Image, ImageDraw
+from imageio_ffmpeg import get_ffmpeg_exe, write_frames
+from tqdm import tqdm
+
+from renderer import i18n
+from renderer.base import LayerBase, load_image_fallback
+from renderer.conman import ConsumableManager
 from renderer.const import COLORS_NORMAL, LAYERS, MAP_NAMES, TIER_ROMAN
 from renderer.data import ReplayData
+from renderer.exceptions import MapLoadError, MapManifestLoadError
 from renderer.layout import (
     BASE_RESOLUTION_HUD,
     BASE_RESOLUTION_NO_HUD,
     DEFAULT_RESOLUTION_16_9,
     LayoutMetrics,
+    timeline_bar_height,
 )
-from renderer.utils import draw_grid, LOGGER
 from renderer.resman import ResourceManager
-from renderer.conman import ConsumableManager
-from renderer.exceptions import MapLoadError, MapManifestLoadError
 from renderer.shipbuilder import ShipBuilder
 from renderer.temporal import (
+    compute_slowmo_windows,
     interpolate_events,
     native_timeline,
     native_timeline_frame_count,
 )
-from PIL import Image, ImageDraw
-from imageio_ffmpeg import get_ffmpeg_exe, write_frames
-from tqdm import tqdm
+from renderer.ui_common import Anonymizer
+from renderer.utils import LOGGER, draw_grid
+
+_KNOWN_LAYERS: frozenset[str] = frozenset(LAYERS) | frozenset(
+    {
+        "LayerTimeline",
+        "LayerTrail",
+        "LayerRangeRing",
+        "LayerMechanics",
+    }
+)
+
+
+@dataclass(frozen=True)
+class LayerVisibility:
+    """Fine-grained visibility toggles for optional minimap & HUD layers."""
+
+    smoke: bool = True
+    shots: bool = True
+    labels: bool = True
+    ribbons: bool = True
+    trails: bool = True
+    ranges: bool = True
+    mechanics: bool = True
+
+    @classmethod
+    def from_hide_flags(
+        cls,
+        *,
+        hide_smoke: bool = False,
+        hide_shots: bool = False,
+        hide_labels: bool = False,
+        hide_ribbons: bool = False,
+        hide_trails: bool = False,
+        hide_ranges: bool = False,
+        hide_mechanics: bool = False,
+    ) -> "LayerVisibility":
+        return cls(
+            smoke=not hide_smoke,
+            shots=not hide_shots,
+            labels=not hide_labels,
+            ribbons=not hide_ribbons,
+            trails=not hide_trails,
+            ranges=not hide_ranges,
+            mechanics=not hide_mechanics,
+        )
+
 
 Number = Union[int, float]
 INTERPOLATION_MODES = ("native", "blend", "motion", "duplicate")
@@ -470,6 +522,12 @@ class RendererBase:
     conman: ConsumableManager
     layout: Optional[LayoutMetrics]
     current_battle_time: int
+    lang: str
+    anon: bool
+    anon_keep_self: bool
+    anonymizer: Optional[Anonymizer]
+    open_meta: Optional[dict[str, Any]]
+    show_timeline: bool
 
     def __init__(self, replay_data: ReplayData) -> None:
         self.replay_data: ReplayData = replay_data
@@ -480,6 +538,12 @@ class RendererBase:
         self.map_origin = (40, 90)
         self.layout: Optional[LayoutMetrics] = None
         self.current_battle_time: int = 0
+        self.lang: str = "en"
+        self.anon: bool = False
+        self.anon_keep_self: bool = False
+        self.anonymizer: Optional[Anonymizer] = None
+        self.open_meta: Optional[dict[str, Any]] = None
+        self.show_timeline: bool = False
 
     def px(self, value: Number) -> int:
         return round(value * self.render_scale)
@@ -490,16 +554,24 @@ class RendererBase:
     def _configure_resolution(
         self,
         resolution: Optional[tuple[int, int]],
-        bottom_bar_h: int = 0,
+        bottom_bar_h: Optional[int] = None,
     ) -> None:
         logs = bool(getattr(self, "logs", False))
         base_size = BASE_RESOLUTION_HUD if logs else BASE_RESOLUTION_NO_HUD
         target_size = resolution or base_size
+        if bottom_bar_h is None:
+            resolved_bar_h = (
+                timeline_bar_height(target_size[1])
+                if getattr(self, "show_timeline", False)
+                else 0
+            )
+        else:
+            resolved_bar_h = int(bottom_bar_h)
         layout = LayoutMetrics.from_size(
             target_size[0],
             target_size[1],
             logs=logs,
-            bottom_bar_h=bottom_bar_h,
+            bottom_bar_h=resolved_bar_h,
         )
         self.layout = layout
         self.render_scale = layout.render_scale
@@ -747,10 +819,11 @@ class RendererBase:
             outline=card_outline,
             width=border_w,
         )
-        label_font = self.resman.load_font("warhelios_bold.ttf", size=10)
+        lang = i18n.normalize_lang(getattr(self, "lang", "en"), default="en")
+        label_font = self.resman.load_font_for_lang(lang, size=10)
         draw.text(
             (layout.card_inner_x0, layout.frag_label_y),
-            "KILL FEED",
+            i18n.t("hud.kill_feed", lang),
             fill=(124, 158, 192, 220),
             font=label_font,
         )
@@ -791,59 +864,151 @@ class RendererBase:
         return cleaned[:best].rstrip() + ellipsis
 
     def _format_map_name(self) -> str:
+        lang = i18n.normalize_lang(getattr(self, "lang", "en"), default="en")
         game_map = self.replay_data.game_map
+        localized = i18n.map_name(game_map, lang)
+        if localized and localized != game_map.replace("_", " "):
+            return localized
         if game_map in MAP_NAMES:
             return MAP_NAMES[game_map]
         cleaned = re.sub(r"^(?:\d+_(?:OC|NE|NA|CO)_|\d+_|[esr]\d+_)", "", game_map)
         return cleaned.replace("_", " ").strip().title() or game_map
 
+    def _lookup_battle_type_entry(self, team_size: int) -> Optional[dict[str, Any]]:
+        bt_id = getattr(self.replay_data, "game_battle_type", -1)
+        if not isinstance(bt_id, int) or bt_id < 0:
+            return None
+        try:
+            bt_data = self.resman.load_json("battle_types.json")
+        except Exception:
+            return None
+        rec = None
+        if isinstance(bt_data, list) and 0 <= bt_id < len(bt_data):
+            rec = bt_data[bt_id]
+        elif isinstance(bt_data, dict):
+            rec = bt_data.get(bt_id, bt_data.get(str(bt_id)))
+        if not isinstance(rec, dict):
+            return None
+        ppt = rec.get("playersPerTeam")
+        # Guard against cross-version battle_types.json index drift
+        if isinstance(ppt, int) and ppt > 0 and team_size > 0 and abs(ppt - team_size) > 1:
+            return None
+        return rec
+
     def _format_battle_mode(self) -> tuple[str, str]:
-        """Returns (mode_badge, cap_style) inferred cleanly from ReplayData."""
+        """Returns localized ``(mode_badge, cap_style)`` prioritizing open_meta & battle_types."""
+        lang = i18n.normalize_lang(getattr(self, "lang", "en"), default="en")
         players = self.replay_data.player_info.values()
         allies = [p for p in players if p.relation in (-1, 0)]
         enemies = [p for p in players if p.relation == 1]
         na, ne = len(allies), len(enemies)
         fmt = f"{na}v{ne}" if na and ne else f"{len(self.replay_data.player_info)}P"
+        open_meta = getattr(self, "open_meta", None) or {}
+        game_type = str(open_meta.get("gameType", "") or "")
+        match_group = str(open_meta.get("matchGroup", "") or "").lower()
+        scenario = str(open_meta.get("scenario", "") or "")
+        bt_rec = self._lookup_battle_type_entry(max(na, ne))
 
+        # Determine cap / scenario style
         events = self.replay_data.events
-        cap_style = "Battle"
-        if events:
-            int_keys = [k for k in events if isinstance(k, int)]
-            first_key = min(int_keys) if int_keys else next(iter(events))
-            cps = list(events[first_key].evt_control.values())
-            n_cps = len(cps)
-            if n_cps == 2 and any(cp.control_point_type == 5 for cp in cps):
-                cap_style = "Standard"
-            elif n_cps >= 2:
-                cap_style = f"Domination ({n_cps} Caps)"
-            elif n_cps == 1:
-                cap_style = "Arms Race"
+        has_airships = bool(getattr(self.replay_data, "airship_paths", ()))
+        cap_style = ""
+        if scenario:
+            cap_style = i18n.scenario_name(scenario, lang)
+        elif bt_rec and bt_rec.get("scenario"):
+            cap_style = i18n.scenario_name(str(bt_rec["scenario"]), lang)
+        if not cap_style:
+            if has_airships:
+                cap_style = i18n.t("hud.cap_airship", lang)
+            elif events:
+                int_keys = [k for k in events if isinstance(k, int)]
+                first_key = min(int_keys) if int_keys else next(iter(events))
+                first_evt = events[first_key]
+                cps = list(first_evt.evt_control.values())
+                n_cps = len(cps)
+                if getattr(first_evt, "evt_drops", ()):
+                    cap_style = i18n.t("hud.cap_arms_race", lang)
+                elif n_cps == 2 and any(cp.control_point_type == 5 for cp in cps):
+                    cap_style = i18n.t("hud.cap_standard", lang)
+                elif n_cps >= 2:
+                    dom_lbl = i18n.t("hud.cap_domination", lang)
+                    cap_style = (
+                        f"{dom_lbl} ({n_cps} Caps)"
+                        if lang == "en"
+                        else f"{dom_lbl} ({n_cps})"
+                    )
+                elif n_cps == 1:
+                    cap_style = i18n.t("hud.cap_arms_race", lang)
+                else:
+                    cap_style = i18n.t("hud.cap_convoy", lang)
             else:
-                cap_style = "Escort / Special"
+                cap_style = i18n.t("hud.cap_standard", lang)
 
         is_ops = self.replay_data.game_map.startswith("s") or getattr(
             self, "is_operations", False
         )
+
+        # Priority 1: authoritative open_meta (eliminates 6v6 false-positive RANKED)
+        gt_low = game_type.lower()
+        if gt_low or match_group:
+            if "ranked" in gt_low or match_group == "ranked":
+                return f"{i18n.t('hud.mode_ranked', lang)} · {fmt}", cap_style
+            if "clan" in gt_low or match_group == "clan":
+                return f"{i18n.t('hud.mode_clan', lang)} · {fmt}", cap_style
+            if "brawl" in gt_low or match_group == "brawl":
+                return f"{i18n.t('hud.mode_brawl', lang)} · {fmt}", cap_style
+            if (
+                "coop" in gt_low
+                or "cooperative" in gt_low
+                or match_group in ("cooperative", "coop")
+            ):
+                return f"{i18n.t('hud.mode_coop', lang)} · {fmt}", cap_style
+            if "pve" in gt_low or "operation" in gt_low or match_group == "pve" or is_ops:
+                ops_cap = cap_style or i18n.t("hud.cap_operation", lang)
+                return i18n.t("hud.mode_operation", lang), ops_cap
+            if "training" in gt_low or match_group == "training":
+                return i18n.t("hud.mode_training", lang), cap_style
+            if "event" in gt_low or match_group == "event":
+                return f"{i18n.t('hud.mode_event', lang)} · {fmt}", cap_style
+            if "random" in gt_low or match_group == "pvp":
+                return f"{i18n.t('hud.mode_random', lang)} · {fmt}", cap_style
+
+        # Priority 2: plausible battle_types.json record
+        if bt_rec is not None:
+            sc_low = str(bt_rec.get("scenario", "") or "").lower()
+            if "ranked" in sc_low:
+                return f"{i18n.t('hud.mode_ranked', lang)} · {fmt}", cap_style
+            if "cvc" in sc_low or "clan" in sc_low:
+                return f"{i18n.t('hud.mode_clan', lang)} · {fmt}", cap_style
+            if "brawl" in sc_low:
+                return f"{i18n.t('hud.mode_brawl', lang)} · {fmt}", cap_style
+            if "coop" in sc_low:
+                return f"{i18n.t('hud.mode_coop', lang)} · {fmt}", cap_style
+            if "pve" in sc_low or "operation" in sc_low or "lepve" in sc_low:
+                return i18n.t("hud.mode_operation", lang), cap_style
+            if "2wagons" in sc_low or "airship" in sc_low or "halloween" in sc_low:
+                return f"{i18n.t('hud.mode_event', lang)} · {fmt}", cap_style
+
+        # Priority 3: clean heuristics without 6v6 false-positive RANKED mislabeling
         if is_ops:
-            return "OPERATION", "PvE Scenario"
+            return i18n.t("hud.mode_operation", lang), i18n.t("hud.cap_operation", lang)
         if ne > 12:
-            return "PVE / EVENT", cap_style
+            return i18n.t("hud.mode_event", lang), cap_style
         if enemies and sum(1 for p in enemies if p.is_bot) >= max(1, ne // 2) and na <= 9:
-            return f"CO-OP · {fmt}", cap_style
-        if self.replay_data.game_battle_type % 10 == 5 or (na == 6 and ne == 6):
-            return f"RANKED · {fmt}", cap_style
+            return f"{i18n.t('hud.mode_coop', lang)} · {fmt}", cap_style
         if na == 7 and ne == 7 and any(p.clan_tag for p in allies):
-            return f"CLAN / BRAWL · {fmt}", cap_style
+            return f"{i18n.t('hud.mode_clan', lang)} · {fmt}", cap_style
         if na != ne and ne == 0:
-            return "TRAINING", cap_style
-        return f"RANDOM · {fmt}", cap_style
+            return i18n.t("hud.mode_training", lang), cap_style
+        return f"{i18n.t('hud.mode_random', lang)} · {fmt}", cap_style
 
     def _draw_header(self, image: Image.Image):
-        """Draws the tactical match metadata header into Card 1."""
+        """Draws the localized tactical match metadata header into Card 1."""
         layout = self.layout
         if layout is None or not layout.logs or layout.card_w <= 0:
             return
 
+        lang = i18n.normalize_lang(getattr(self, "lang", "en"), default="en")
         overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         logo = load_image_fallback(self.resman, ["logo.png"])
@@ -861,7 +1026,7 @@ class RendererBase:
         max_w = max(1, right_x - text_x)
 
         mode_badge, cap_style = self._format_battle_mode()
-        font_badge = self.resman.load_font("warhelios_bold.ttf", size=12)
+        font_badge = self.resman.load_font_for_lang(lang, size=12)
         bb = font_badge.getbbox(mode_badge)
         bw, bh = bb[2] - bb[0], bb[3] - bb[1]
         pad_x, pad_y = self.px(8), self.px(4)
@@ -885,9 +1050,10 @@ class RendererBase:
             font=font_badge,
         )
 
-        font_title = self.resman.load_font("warhelios_bold.ttf", size=22)
+        title_raw = i18n.t("hud.title", lang)
+        font_title = self.resman.load_font_for_lang(lang, size=22)
         title_max_w = max(1, pill_x0 - text_x - self.px(10))
-        title_str = self._fit_text("Minimap Renderer", font_title, title_max_w)
+        title_str = self._fit_text(title_raw, font_title, title_max_w)
         tb = font_title.getbbox(title_str)
         draw.text(
             (text_x, self.px(20) - tb[1] + self.px(2)),
@@ -903,10 +1069,10 @@ class RendererBase:
         )
 
         # Row 2: Map Name · Mode · Client Version
-        map_name = self._format_map_name()
+        map_label = self._format_map_name()
         ver_str = self.replay_data.game_version.replace("_", ".")
-        meta_text = f"{map_name}  ·  {cap_style}  ·  v{ver_str}"
-        font_meta = self.resman.load_font_with_text(meta_text, size=14)
+        meta_text = f"{map_label}  ·  {cap_style}  ·  v{ver_str}"
+        font_meta = self.resman.load_font_for_lang(lang, size=14)
         meta_fit = self._fit_text(meta_text, font_meta, max_w)
         mb = font_meta.getbbox(meta_fit)
         draw.text(
@@ -921,8 +1087,11 @@ class RendererBase:
         if getattr(self, "dual_mode", False):
             g_tag = getattr(self, "green_tag", None) or "GREEN"
             r_tag = getattr(self, "red_tag", None) or "RED"
-            font_row3 = self.resman.load_font_with_text(f"{g_tag}{r_tag}", size=15)
-            vs_text = "  vs  "
+            vs_word = i18n.t("common.vs", lang)
+            font_row3 = self.resman.load_font_with_text(
+                f"{g_tag}{r_tag}{vs_word}", size=15
+            )
+            vs_text = f"  {vs_word}  "
             vs_w = font_row3.getbbox(vs_text)[2] - font_row3.getbbox(vs_text)[0]
             half_w = max(20, (max_w - vs_w) // 2)
             g_str = self._fit_text(f"[{g_tag}]", font_row3, half_w)
@@ -945,12 +1114,22 @@ class RendererBase:
 
         ships = self.resman.load_json("ships.json")
         ship_info = ships.get(owner.ship_params_id, {})
-        ship_name = ship_info.get("name", "")
+        ship_name_raw = ship_info.get("name", "")
+        ship_idx = ship_info.get("index", "")
+        ship_name = (
+            i18n.ship_name(ship_idx, lang, fallback=ship_name_raw)
+            if (lang != "en" and ship_idx)
+            else ship_name_raw
+        )
         level = ship_info.get("level", 0)
         tier_str = TIER_ROMAN[level - 1] if 1 <= level <= len(TIER_ROMAN) else ""
         ship_suffix = f"  ·  {tier_str} {ship_name}".rstrip() if ship_name else ""
 
-        if getattr(self, "anon", False):
+        anonymizer = getattr(self, "anonymizer", None)
+        if anonymizer is not None:
+            clan_tag = anonymizer.clan_tag_for_player(owner)
+            player_name = anonymizer.name_for_player(owner)
+        elif getattr(self, "anon", False):
             clan_tag = "#" * len(owner.clan_tag) if owner.clan_tag else ""
             player_name = getattr(self, "usernames", {}).get(owner.id, owner.name)
         else:
@@ -958,9 +1137,12 @@ class RendererBase:
             player_name = owner.name
 
         clan_prefix = f"[{clan_tag}] " if clan_tag else ""
-        font_row3 = self.resman.load_font_with_text(
-            f"{clan_prefix}{player_name}{ship_suffix}", size=15
-        )
+        row3_sample = f"{clan_prefix}{player_name}{ship_suffix}"
+        spec_r3 = self.resman.select_font_filename_for_text(row3_sample)
+        if spec_r3 == "warhelios_bold.ttf" and lang != "en":
+            font_row3 = self.resman.load_font_for_lang(lang, size=15)
+        else:
+            font_row3 = self.resman.load_font_with_text(row3_sample, size=15)
         cb = font_row3.getbbox(clan_prefix) if clan_prefix else (0, 0, 0, 0)
         clan_w = cb[2] - cb[0]
         sb = font_row3.getbbox(ship_suffix) if ship_suffix else (0, 0, 0, 0)
@@ -1081,7 +1263,7 @@ class RendererBase:
         return r * self.minimap_scaling
 
     def _load_layer(self, layer_name: str) -> Type[LayerBase]:
-        assert layer_name in LAYERS
+        assert layer_name in _KNOWN_LAYERS
         versioned_layers_pkg = (
             f"{__package__}.versions.{self.replay_data.game_version}"
         )
@@ -1105,6 +1287,10 @@ class RenderDual(RendererBase):
         team_tracers: bool = False,
         use_tqdm: bool = True,
         logs: bool = False,
+        lang: str = "en",
+        anon: bool = False,
+        anon_keep_self: bool = False,
+        open_meta: Optional[dict[str, Any]] = None,
     ):
         super().__init__(green_replay_data)
         self.conman = ConsumableManager([green_replay_data, red_replay_data])
@@ -1130,6 +1316,20 @@ class RenderDual(RendererBase):
         self.red_tag = red_tag
         self.team_tracers = team_tracers
         self.use_tqdm = use_tqdm
+        self.lang: str = i18n.normalize_lang(lang, default="en")
+        self.anon: bool = bool(anon)
+        self.anon_keep_self: bool = bool(anon_keep_self)
+        self.open_meta: Optional[dict[str, Any]] = open_meta
+        self.anonymizer: Anonymizer = Anonymizer(
+            self.replay_data.player_info,
+            enabled=self.anon,
+            owner_id=self.replay_data.owner_id,
+            keep_self=self.anon_keep_self,
+            label_template=i18n.t("common.player_anon", self.lang),
+        )
+        self.usernames: dict[int, str] = (
+            self.anonymizer.usernames_map() if self.anon else {}
+        )
 
     def start(
         self,
@@ -1270,6 +1470,21 @@ class Renderer(RendererBase):
         enable_chat: bool = True,
         team_tracers: bool = False,
         use_tqdm: bool = False,
+        lang: str = "en",
+        anon_keep_self: bool = False,
+        enable_quick_cmd: bool = True,
+        hide_smoke: bool = False,
+        hide_shots: bool = False,
+        hide_labels: bool = False,
+        hide_ribbons: bool = False,
+        hide_trails: bool = False,
+        hide_ranges: bool = False,
+        hide_mechanics: bool = False,
+        trail_seconds: int = 45,
+        show_timeline: bool = False,
+        open_meta: Optional[dict[str, Any]] = None,
+        quick_commands: Optional[Sequence[tuple[float, int, Any]]] = None,
+        battle_start_time: Optional[float] = None,
     ):
         """Orchestrates the rendering process.
 
@@ -1280,21 +1495,44 @@ class Renderer(RendererBase):
         # MAP INFO
         self.logs: bool = logs
         self.is_operations: bool = False
-        self.anon: bool = anon
+        self.anon: bool = bool(anon)
+        self.anon_keep_self: bool = bool(anon_keep_self)
         self.enable_chat: bool = enable_chat
+        self.enable_quick_cmd: bool = bool(enable_quick_cmd)
         self.team_tracers: bool = team_tracers
-        self.usernames: dict[int, str] = {}
+        self.lang: str = i18n.normalize_lang(lang, default="en")
+        self.trail_seconds: int = max(0, int(trail_seconds))
+        self.show_timeline: bool = bool(show_timeline)
+        self.hide_labels: bool = bool(hide_labels)
+        self.layer_visibility: LayerVisibility = LayerVisibility.from_hide_flags(
+            hide_smoke=hide_smoke,
+            hide_shots=hide_shots,
+            hide_labels=hide_labels,
+            hide_ribbons=hide_ribbons,
+            hide_trails=hide_trails or (self.trail_seconds <= 0),
+            hide_ranges=hide_ranges,
+            hide_mechanics=hide_mechanics,
+        )
+        self.open_meta: Optional[dict[str, Any]] = open_meta
+        self.quick_commands: list[tuple[float, int, Any]] = (
+            list(quick_commands) if quick_commands else []
+        )
+        self.battle_start_time: Optional[float] = battle_start_time
         self.dual_mode: bool = False
         self.bg_color: tuple[int, int, int] = (0, 0, 0)
         self.use_tqdm = use_tqdm
         self._builder = ShipBuilder(self.resman)
 
-        if self.anon:
-            for i, (pid, pi) in enumerate(
-                self.replay_data.player_info.items(), 1
-            ):
-                name = f"Player {i}"
-                self.usernames[pid] = name
+        self.anonymizer: Anonymizer = Anonymizer(
+            self.replay_data.player_info,
+            enabled=self.anon,
+            owner_id=self.replay_data.owner_id,
+            keep_self=self.anon_keep_self,
+            label_template=i18n.t("common.player_anon", self.lang),
+        )
+        self.usernames: dict[int, str] = (
+            self.anonymizer.usernames_map() if self.anon else {}
+        )
 
     def _check_if_operations(self):
         self.is_operations = self.replay_data.game_map.startswith('s')
@@ -1343,8 +1581,26 @@ class Renderer(RendererBase):
         interpolation: str = "native",
         encoder: str = "auto",
         video_codec: str = "h264",
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        slowmo_kills: bool = False,
+        slowmo_factor: float = 0.33,
+        ending: Optional[bool] = None,
     ):
-        """Starts the rendering process"""
+        """Starts the rendering process."""
+        if start_time is not None and start_time < 0:
+            raise ValueError("start_time must be >= 0")
+        if end_time is not None and end_time < 0:
+            raise ValueError("end_time must be >= 0")
+        if (
+            start_time is not None
+            and end_time is not None
+            and start_time >= end_time
+        ):
+            raise ValueError("start_time must be less than end_time")
+        if not (0.0 < float(slowmo_factor) <= 1.0):
+            raise ValueError("slowmo_factor must be within (0, 1]")
+
         self._check_if_operations()
         self._configure_resolution(resolution)
         if interpolation == "native" and speed is not None and fps < speed:
@@ -1356,10 +1612,13 @@ class Renderer(RendererBase):
         assert self.minimap_fg
         assert self.minimap_bg
 
+        vis = self.layer_visibility
         layer_ship = self._load_layer("LayerShip")(self)
-        layer_shot = self._load_layer("LayerShot")(self)
+        layer_shot = self._load_layer("LayerShot")(self) if vis.shots else None
         layer_torpedo = self._load_layer("LayerTorpedo")(self)
-        layer_smoke = self._load_layer("LayerSmoke")(self)
+        layer_smoke = (
+            self._load_layer("LayerSmoke")(self) if vis.smoke else None
+        )
         layer_plane = self._load_layer("LayerPlane")(self)
         layer_ward = self._load_layer("LayerWard")(self)
         layer_building = self._load_layer("LayerBuilding")(self)
@@ -1369,9 +1628,20 @@ class Renderer(RendererBase):
         layer_counter = self._load_layer("LayerCounter")(self)
         layer_frag = self._load_layer("LayerFrag")(self)
         layer_timer = self._load_layer("LayerTimer")(self)
-        layer_ribbon = self._load_layer("LayerRibbon")(self)
+        layer_ribbon = (
+            self._load_layer("LayerRibbon")(self) if vis.ribbons else None
+        )
         layer_chat = self._load_layer("LayerChat")(self)
         layer_markers = self._load_layer("LayerMarkers")(self)
+        layer_trail = (
+            self._load_layer("LayerTrail")(self) if vis.trails else None
+        )
+        layer_range_ring = (
+            self._load_layer("LayerRangeRing")(self) if vis.ranges else None
+        )
+        layer_mechanics = (
+            self._load_layer("LayerMechanics")(self) if vis.mechanics else None
+        )
 
         video_writer = self.get_writer(
             path, fps, quality, speed, resolution, interpolation, encoder,
@@ -1381,10 +1651,85 @@ class Renderer(RendererBase):
             video_writer.send(None)
 
             self._draw_header(self.minimap_bg)
-            event_keys = sorted(self.replay_data.events)
-            if not event_keys:
+            all_event_keys = sorted(
+                k for k in self.replay_data.events if isinstance(k, int)
+            )
+            if not all_event_keys:
                 return
-            last_key = event_keys[-1]
+
+            full_last_key = all_event_keys[-1]
+            pre_keys = [
+                k
+                for k in all_event_keys
+                if start_time is not None and k < start_time
+            ]
+            render_keys = [
+                k
+                for k in all_event_keys
+                if (start_time is None or k >= start_time)
+                and (end_time is None or k <= end_time)
+            ]
+            if not render_keys:
+                return
+
+            last_key = render_keys[-1]
+            truncated_end = end_time is not None and last_key < full_last_key
+            show_ending = (
+                (not truncated_end) if ending is None else bool(ending)
+            )
+
+            slowmo_windows = (
+                compute_slowmo_windows(self.replay_data.events, render_keys)
+                if slowmo_kills
+                else []
+            )
+            layer_timeline = (
+                self._load_layer("LayerTimeline")(
+                    self,
+                    event_keys=all_event_keys,
+                    slowmo_windows=slowmo_windows,
+                )
+                if self.show_timeline
+                else None
+            )
+
+            # Pure-state fast-forward across timestamps < start_time (zero PIL drawing)
+            if pre_keys:
+                start_k = render_keys[0]
+                shot_ff_cutoff = start_k - 20
+                trail_ff_cutoff = start_k - self.trail_seconds
+                plane_ff_cutoff = start_k - 5
+                markers_ff_cutoff = start_k - 4
+                mechanics_ff_cutoff = start_k - 8
+                for idx, k in enumerate(pre_keys):
+                    next_k = (
+                        pre_keys[idx + 1]
+                        if idx + 1 < len(pre_keys)
+                        else start_k
+                    )
+                    dt = float(max(1, next_k - k))
+                    self.current_battle_time = int(k)
+                    self.conman.update(k)
+                    layer_ship.advance_state(k, dt)
+                    layer_torpedo.advance_state(k, dt)
+                    if k >= plane_ff_cutoff:
+                        layer_plane.advance_state(k, dt)
+                    if k >= markers_ff_cutoff:
+                        layer_markers.advance_state(k, dt)
+                    if layer_trail is not None and k >= trail_ff_cutoff:
+                        layer_trail.advance_state(k, dt)
+                    if layer_mechanics is not None and k >= mechanics_ff_cutoff:
+                        layer_mechanics.advance_state(k, dt)
+                    if layer_shot is not None and k >= shot_ff_cutoff:
+                        layer_shot.advance_state(
+                            k, dt, target_start_time=start_k
+                        )
+                    if self.logs:
+                        layer_frag.advance_state(k, dt)
+                        if self.enable_chat:
+                            layer_chat.advance_state(k, dt)
+                layer_ship.flush_dead_overlay()
+
             last_per = 0.0
 
             def update_progress(index: int, total: int):
@@ -1401,17 +1746,33 @@ class Renderer(RendererBase):
                 minimap_bg = Image.new("RGBA", self.output_size)
                 minimap_bg.paste(self.minimap_bg, (0, 0))
 
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_background(game_time, minimap_img)
+
                 if not self.is_operations:
                     layer_capture.draw(game_time, minimap_img)
                     layer_score.draw(game_time, minimap_bg)
 
                 layer_building.draw(game_time, minimap_img)
                 layer_ward.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_midground(game_time, minimap_img)
+                if layer_trail is not None:
+                    layer_trail.draw(game_time, minimap_img)
+                layer_ship.draw_dead(game_time, minimap_img)
+                if layer_range_ring is not None:
+                    layer_range_ring.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_dynamic(game_time, minimap_img)
                 layer_markers.draw(game_time, minimap_img)
-                layer_shot.draw(game_time, minimap_img)
+                if layer_shot is not None:
+                    layer_shot.draw(game_time, minimap_img)
                 layer_torpedo.draw(game_time, minimap_img)
-                layer_ship.draw(game_time, minimap_img)
-                layer_smoke.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_projectiles(game_time, minimap_img)
+                layer_ship.draw(game_time, minimap_img, draw_dead=False)
+                if layer_smoke is not None:
+                    layer_smoke.draw(game_time, minimap_img)
                 layer_plane.draw(game_time, minimap_img)
                 layer_timer.draw(game_time, minimap_bg)
 
@@ -1419,10 +1780,17 @@ class Renderer(RendererBase):
                     layer_health.draw(game_time, minimap_bg)
                     layer_counter.draw(game_time, minimap_bg)
                     layer_frag.draw(game_time, minimap_bg)
-
-                    layer_ribbon.draw(game_time, minimap_bg)
+                    if layer_ribbon is not None:
+                        layer_ribbon.draw(game_time, minimap_bg)
                     if self.enable_chat:
                         layer_chat.draw(game_time, minimap_bg)
+
+                if layer_timeline is not None:
+                    layer_timeline.draw(
+                        game_time,
+                        minimap_bg,
+                        current_time_sec=float(self.current_battle_time),
+                    )
 
                 return minimap_img, minimap_bg
 
@@ -1433,12 +1801,19 @@ class Renderer(RendererBase):
                 minimap_img.paste(self.minimap_fg, (0, 0))
                 minimap_bg.paste(self.minimap_bg, (0, 0))
 
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_background(game_time, minimap_img)
+
                 if not self.is_operations:
                     layer_capture.draw(game_time, minimap_img)
                     layer_score.draw(game_time, minimap_bg)
 
                 layer_building.draw(game_time, minimap_img)
                 layer_ward.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_midground(game_time, minimap_img)
+                if layer_trail is not None:
+                    layer_trail.draw(game_time, minimap_img)
                 layer_ship.draw_dead(game_time, minimap_img)
                 layer_timer.draw(game_time, minimap_bg)
 
@@ -1446,28 +1821,59 @@ class Renderer(RendererBase):
                     layer_health.draw(game_time, minimap_bg)
                     layer_counter.draw(game_time, minimap_bg)
                     layer_frag.draw(game_time, minimap_bg)
-                    layer_ribbon.draw(game_time, minimap_bg)
+                    if layer_ribbon is not None:
+                        layer_ribbon.draw(game_time, minimap_bg)
                     if self.enable_chat:
                         layer_chat.draw(game_time, minimap_bg)
 
                 return minimap_img, minimap_bg
 
             def draw_dynamic(game_time, minimap_img):
+                if layer_range_ring is not None:
+                    layer_range_ring.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_dynamic(game_time, minimap_img)
                 layer_markers.draw(game_time, minimap_img)
-                layer_shot.draw(game_time, minimap_img)
+                if layer_shot is not None:
+                    layer_shot.draw(game_time, minimap_img)
                 layer_torpedo.draw(game_time, minimap_img)
+                if layer_mechanics is not None:
+                    layer_mechanics.draw_projectiles(game_time, minimap_img)
                 layer_ship.draw(game_time, minimap_img, draw_dead=False)
-                layer_smoke.draw(game_time, minimap_img)
+                if layer_smoke is not None:
+                    layer_smoke.draw(game_time, minimap_img)
                 layer_plane.draw(game_time, minimap_img)
+
+            def emit_single_frame(minimap_img, minimap_bg):
+                if isinstance(video_writer, AsyncFrameWriter):
+                    frame_buf = video_writer.get_buffer(
+                        self.output_size, mode="RGB"
+                    )
+                    frame_buf.paste(minimap_bg, (0, 0))
+                    frame_buf.paste(minimap_img, self.map_origin)
+                    frame_buf._interval_ver = None
+                    video_writer.send_pooled(frame_buf)
+                else:
+                    minimap_bg.paste(minimap_img, self.map_origin)
+                    self._write_frame(video_writer, minimap_bg)
 
             if interpolation == "native":
                 source_speed = speed if speed is not None else fps
                 self.frame_delta = source_speed / fps
                 timeline = native_timeline(
-                    event_keys, fps, source_speed, include_delta=True
+                    render_keys,
+                    fps,
+                    source_speed,
+                    include_delta=True,
+                    slowmo_windows=slowmo_windows,
+                    slowmo_factor=slowmo_factor,
                 )
                 normal_frame_count = native_timeline_frame_count(
-                    event_keys, fps, source_speed
+                    render_keys,
+                    fps,
+                    source_speed,
+                    slowmo_windows=slowmo_windows,
+                    slowmo_factor=slowmo_factor,
                 )
                 prog = (
                     tqdm(timeline, total=normal_frame_count)
@@ -1510,6 +1916,9 @@ class Renderer(RendererBase):
                             interval_version += 1
                         dynamic_map.paste(interval_map, (0, 0))
                         draw_dynamic(sample_key, dynamic_map)
+                        cur_t_sec = float(current_key) + alpha * float(
+                            interval_dt
+                        )
                         if isinstance(video_writer, AsyncFrameWriter):
                             frame_buf = video_writer.get_buffer(
                                 self.output_size, mode="RGB"
@@ -1521,9 +1930,21 @@ class Renderer(RendererBase):
                                 frame_buf.paste(interval_output, (0, 0))
                                 frame_buf._interval_ver = interval_version
                             frame_buf.paste(dynamic_map, self.map_origin)
+                            if layer_timeline is not None:
+                                layer_timeline.draw(
+                                    sample_key,
+                                    frame_buf,
+                                    current_time_sec=cur_t_sec,
+                                )
                             video_writer.send_pooled(frame_buf)
                         else:
                             interval_output.paste(dynamic_map, self.map_origin)
+                            if layer_timeline is not None:
+                                layer_timeline.draw(
+                                    sample_key,
+                                    interval_output,
+                                    current_time_sec=cur_t_sec,
+                                )
                             self._write_frame(video_writer, interval_output)
                     finally:
                         self.replay_data.events.pop(sample_key)
@@ -1532,13 +1953,16 @@ class Renderer(RendererBase):
                 self.conman.update(last_key)
                 update_progress(normal_frame_count, normal_frame_count + 1)
                 minimap_img, minimap_bg = draw_frame(last_key)
-                self._write_ending(
-                    video_writer, minimap_img, minimap_bg, fps
-                )
+                if show_ending:
+                    self._write_ending(
+                        video_writer, minimap_img, minimap_bg, fps
+                    )
+                else:
+                    emit_single_frame(minimap_img, minimap_bg)
                 return
 
-            prog = tqdm(event_keys) if self.use_tqdm else event_keys
-            total = len(event_keys)
+            prog = tqdm(render_keys) if self.use_tqdm else render_keys
+            total = len(render_keys)
 
             for idx, game_time in enumerate(prog):
                 update_progress(idx, total)
@@ -1546,29 +1970,20 @@ class Renderer(RendererBase):
                 self.conman.update(game_time)
                 minimap_img, minimap_bg = draw_frame(game_time)
 
-                if game_time == last_key:
+                if game_time == last_key and show_ending:
                     timeline_fps = speed if speed is not None else fps
                     self._write_ending(
                         video_writer, minimap_img, minimap_bg, timeline_fps
                     )
-                elif isinstance(video_writer, AsyncFrameWriter):
-                    frame_buf = video_writer.get_buffer(
-                        self.output_size, mode="RGB"
-                    )
-                    frame_buf.paste(minimap_bg, (0, 0))
-                    frame_buf.paste(minimap_img, self.map_origin)
-                    frame_buf._interval_ver = None
-                    video_writer.send_pooled(frame_buf)
                 else:
-                    minimap_bg.paste(minimap_img, self.map_origin)
-                    self._write_frame(video_writer, minimap_bg)
+                    emit_single_frame(minimap_img, minimap_bg)
         finally:
             video_writer.close()
 
     def _write_ending(
         self, video_writer, minimap_img, minimap_bg, timeline_fps
     ):
-        font = self.resman.load_font("warhelios_bold.ttf", size=48)
+        lang = i18n.normalize_lang(getattr(self, "lang", "en"), default="en")
         player = self.replay_data.player_info.get(self.replay_data.owner_id)
         game_result = getattr(self.replay_data, "game_result", None)
         team_id = (
@@ -1579,16 +1994,29 @@ class Renderer(RendererBase):
         player_team_id = getattr(player, "team_id", None) if player else None
 
         if team_id == -1 or player_team_id is None:
-            text = "DRAW"
+            text = i18n.t("result.draw", lang)
         elif team_id == player_team_id:
-            text = "VICTORY"
+            text = i18n.t("result.victory", lang)
         else:
-            text = "DEFEAT"
+            text = i18n.t("result.defeat", lang)
+
+        font_size = 48
+        font = self.resman.load_font_for_lang(lang, size=font_size)
+        max_banner_w = max(40, round(minimap_img.width * 0.88))
+        while font_size > 24:
+            tb_check = font.getbbox(text)
+            if (tb_check[2] - tb_check[0]) <= max_banner_w:
+                break
+            font_size -= 4
+            font = self.resman.load_font_for_lang(lang, size=font_size)
 
         stroke_width = max(1, self.px(4))
-        tw, th = map(lambda i: i / 2, font.getbbox(text)[2:])
+        tb_plain = font.getbbox(text)
+        tw = (tb_plain[2] - tb_plain[0]) / 2.0
+        th = (tb_plain[3] - tb_plain[1]) / 2.0
         mid_x, mid_y = map(lambda i: i / 2, minimap_img.size)
-        px, py = mid_x - tw, mid_y - th - self.px(6)
+        px = mid_x - tw - tb_plain[0]
+        py = mid_y - th - tb_plain[1] - self.px(6)
 
         tb = font.getbbox(text, stroke_width=stroke_width)
         pad = stroke_width + 4

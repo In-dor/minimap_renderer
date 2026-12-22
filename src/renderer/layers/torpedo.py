@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import ceil, cos, degrees, floor, radians, sin
+from math import ceil, cos, degrees, floor, pi, sin
 from typing import Optional, Union
 
 from PIL import Image, ImageDraw
@@ -7,7 +7,8 @@ from renderer.base import LayerBase
 from renderer.const import COLORS_NORMAL
 from renderer.data import AcousticTorpedo, ReplayData
 from renderer.render import Renderer
-from renderer.utils import flip_y
+
+_HALF_PI = pi / 2.0
 
 DEFAULT_TORPEDO_MAX_RANGE_BW = 700.0
 TORPEDO_RANGE_MARGIN = 1.08
@@ -108,17 +109,16 @@ class LayerTorpedoBase(LayerBase):
             return COLORS_NORMAL[0 if self._color == "green" else 1]
         return COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
 
-    def draw(
-        self,
-        game_time: int,
-        draw_or_image: Union[ImageDraw.ImageDraw, Image.Image],
-    ):
-        """Draws the torpedoes to the minimap."""
-        events = self._replay_data.events[game_time]
+    def _step_torpedoes(
+        self, game_time: int, dt: float, *, collect_dots: bool
+    ) -> list[tuple[int, int, str, bool]]:
+        events = self._replay_data.events.get(game_time)
+        if events is None:
+            return []
         self._hits.update(events.evt_hits)
 
         if not events.evt_torpedo and not self._active_torpedoes:
-            return
+            return []
 
         if self._hits and self._active_torpedoes:
             intersection = self._hits.intersection(self._active_torpedoes)
@@ -169,7 +169,7 @@ class LayerTorpedoBase(LayerBase):
             if space_size and space_size > 0
             else 0.0
         )
-        dt = float(self._renderer.frame_delta)
+        step_dt = float(dt)
         dots: list[tuple[int, int, str, bool]] = []
 
         for sid in list(self._active_torpedoes):
@@ -183,14 +183,11 @@ class LayerTorpedoBase(LayerBase):
                 state.just_spawned = False
             else:
                 if state.yaw_speed:
-                    state.yaw += state.yaw_speed * dt
-                x1, y1 = flip_y((state.x, state.y))
-                angle = state.yaw - radians(90)
-                step_bw = state.speed_bw * dt
-                x2 = x1 + step_bw * cos(angle)
-                y2 = y1 + step_bw * sin(angle)
-                state.x = x2
-                state.y = -y2
+                    state.yaw += state.yaw_speed * step_dt
+                angle = state.yaw - _HALF_PI
+                step_bw = state.speed_bw * step_dt
+                state.x += step_bw * cos(angle)
+                state.y -= step_bw * sin(angle)
                 state.traveled_bw += abs(step_bw)
 
                 if state.traveled_bw > state.max_range_bw or (
@@ -202,10 +199,26 @@ class LayerTorpedoBase(LayerBase):
                     self._acoustic_torpedo_buf.pop(sid, None)
                     continue
 
-            x, y = self._renderer.get_scaled((state.x, state.y))
-            color = self._torpedo_color(relation)
-            dots.append((x, y, color, sid in self._acoustic_ids))
+            if collect_dots:
+                x, y = self._renderer.get_scaled((state.x, state.y))
+                color = self._torpedo_color(relation)
+                dots.append((x, y, color, sid in self._acoustic_ids))
 
+        return dots
+
+    def advance_state(self, game_time: int, dt: float = 1.0) -> None:
+        """Pure-state fast-forward updating torpedo kinematics, hits, and expiry."""
+        self._step_torpedoes(game_time, dt, collect_dots=False)
+
+    def draw(
+        self,
+        game_time: int,
+        draw_or_image: Union[ImageDraw.ImageDraw, Image.Image],
+    ):
+        """Draws the torpedoes to the minimap."""
+        dots = self._step_torpedoes(
+            game_time, float(self._renderer.frame_delta), collect_dots=True
+        )
         if not dots:
             return
 

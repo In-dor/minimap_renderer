@@ -6,6 +6,7 @@ LOGICAL_HEIGHT = 850
 LOGICAL_MAP_SIZE = 760
 LOGICAL_LEFT_PANE_W = 800
 LOGICAL_HUD_WIDTH = 1360
+LOGICAL_TIMELINE_H = 22
 
 MIN_HUD_ASPECT = 1.55
 MAX_HUD_ASPECT = 2.40
@@ -23,6 +24,18 @@ def minimap_only_size_for_height(height: int) -> tuple[int, int]:
         raise ValueError("height must be a positive even integer")
     width = max(2, 2 * round((height * LOGICAL_LEFT_PANE_W / LOGICAL_HEIGHT) / 2))
     return (width, height)
+
+
+def timeline_bar_height(height: int) -> int:
+    """Computes scaled bottom timeline bar height (~px(22)) for a target canvas height."""
+    if height <= 0:
+        return 0
+    return max(
+        16,
+        round(
+            height * LOGICAL_TIMELINE_H / float(LOGICAL_HEIGHT + LOGICAL_TIMELINE_H)
+        ),
+    )
 
 
 def validate_resolution(
@@ -52,7 +65,10 @@ def validate_resolution(
             )
     else:
         expected_w = usable_h * LOGICAL_LEFT_PANE_W / LOGICAL_HEIGHT
-        if abs(width - expected_w) > 2.0:
+        expected_full_w = height * LOGICAL_LEFT_PANE_W / LOGICAL_HEIGHT
+        valid_usable = abs(width - expected_w) <= 2.0
+        valid_full = bottom_bar_h > 0 and abs(width - expected_full_w) <= 2.0
+        if not (valid_usable or valid_full):
             raise ValueError(
                 "resolution must preserve the 800:850 minimap-only aspect ratio "
                 f"(got {width}x{usable_h})"

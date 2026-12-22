@@ -1,22 +1,78 @@
 from collections import OrderedDict
-from typing import Optional
-from ..data import ReplayData
-from renderer.render import Renderer
-from renderer.base import LayerBase
-from renderer.const import RELATION_NORMAL_STR, COLORS_NORMAL
-from renderer.utils import (
-    generate_holder,
-    draw_health_bar,
-    LOGGER,
-)
-
-from PIL import Image, ImageDraw
-from math import hypot
 from functools import lru_cache
+from math import hypot
+from typing import Optional
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from ..data import ReplayData
+from renderer.base import LayerBase
+from renderer.const import COLORS_NORMAL, RELATION_NORMAL_STR
+from renderer.render import Renderer
+from renderer.utils import (
+    LOGGER,
+    draw_health_bar,
+    generate_holder,
+)
 
 _HOLDER_CACHE_MAX = 512
 _CONSUMABLE_CACHE_MAX = 512
 _ROTATED_ICON_CACHE_MAX = 2048
+_DIMMED_ICON_CACHE_MAX = 512
+
+
+@lru_cache(maxsize=64)
+def _build_depth_ladder(level: int, bar_w: int, bar_h: int) -> Image.Image:
+    """Renders a crisp 3-pip vertical submarine depth ladder (no text line)."""
+    w = max(3, int(bar_w))
+    h = max(9, int(bar_h))
+    img = Image.new("RGBA", (w + 2, h + 2), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # Dark slim housing for high contrast over ocean/grid
+    draw.rectangle([(0, 0), (w + 1, h + 1)], fill=(6, 12, 20, 210))
+    seg_h = max(2, (h - 2) // 3)
+    lit_colors = {
+        1: (124, 232, 255, 240),  # periscope
+        2: (72, 184, 255, 240),   # operating
+        3: (48, 132, 245, 245),   # max depth
+    }
+    lit_c = lit_colors.get(level, lit_colors[2])
+    off_c = (44, 62, 82, 150)
+    for idx in range(3):
+        y0 = 1 + idx * (seg_h + 1)
+        y1 = min(h, y0 + seg_h - 1)
+        if y1 < y0:
+            continue
+        fill_c = lit_c if idx < level else off_c
+        draw.rectangle([(1, y0), (w, y1)], fill=fill_c)
+    return img
+
+
+@lru_cache(maxsize=64)
+def _build_rage_halo(diameter: int, pulse_idx: int, width: int) -> Image.Image:
+    """Renders a subtle pulsing golden outline ring for active Combat Instructions."""
+    d = max(10, int(diameter))
+    aa = 2
+    w = d * aa
+    sw = max(2, int(width) * aa)
+    alphas = (125, 165, 210, 165)
+    alpha = alphas[pulse_idx % len(alphas)]
+    base = Image.new("RGBA", (w, w), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(base)
+    draw.ellipse(
+        [(sw, sw), (w - 1 - sw, w - 1 - sw)],
+        outline=(255, 212, 76, alpha),
+        width=sw,
+    )
+    outer_a = max(25, alpha // 3)
+    draw.ellipse(
+        [(1, 1), (w - 2, w - 2)],
+        outline=(255, 228, 120, outer_a),
+        width=max(1, sw // 2),
+    )
+    return base.resize((d, d), resample=Image.Resampling.LANCZOS)
+
 
 MIN_VIEW_DISTANCES = {
     1: 15000,
@@ -89,8 +145,12 @@ class LayerShipBase(LayerBase):
         )
         self._owner_view_range = self._get_max_dist()
         self._deads: set[int] = set()
+        self._pending_dead: dict[int, tuple] = {}
         self._rotated_icon_cache: OrderedDict[
             tuple[str, float], Optional[Image.Image]
+        ] = OrderedDict()
+        self._dimmed_icon_cache: OrderedDict[
+            tuple[str, float, int], Optional[Image.Image]
         ] = OrderedDict()
         self._image_dead = Image.new(
             renderer.minimap_fg.mode, renderer.minimap_fg.size
@@ -100,6 +160,7 @@ class LayerShipBase(LayerBase):
         # cached box lets us composite only the region that actually contains
         # sprites while keeping the exact same pixels.
         self._dead_bbox: Optional[tuple[int, int, int, int]] = None
+        self._rage_tick: int = 0
 
     @staticmethod
     def _mapping_get(mapping: dict, aid: int):
@@ -160,12 +221,86 @@ class LayerShipBase(LayerBase):
                     max_dist *= mod_coef
         return max_dist
 
+    @staticmethod
+    def _composite_clipped(
+        target: Image.Image, sprite: Image.Image, dx: int, dy: int
+    ) -> None:
+        src_x = max(0, -dx)
+        src_y = max(0, -dy)
+        dst_x = max(0, dx)
+        dst_y = max(0, dy)
+        vis_w = min(sprite.width - src_x, target.width - dst_x)
+        vis_h = min(sprite.height - src_y, target.height - dst_y)
+        if vis_w <= 0 or vis_h <= 0:
+            return
+        target.alpha_composite(
+            sprite,
+            dest=(dst_x, dst_y),
+            source=(src_x, src_y, src_x + vis_w, src_y + vis_h),
+        )
+
+    def _stamp_dead_vehicle(self, vehicle, player, ship) -> None:
+        if self._color:
+            relation = 0 if self._color == "green" else 1
+        else:
+            relation = player.relation
+
+        icon_name = self._ship_icon_name(
+            False,
+            vehicle.is_visible,
+            ship.get("species", "Cruiser"),
+            relation,
+            False,
+            vehicle.visibility_flag,
+            self._renderer.dual_mode,
+        )
+        angle = round(-vehicle.yaw * 2) / 2
+        icon = self._get_rotated_ship_icon(icon_name, angle)
+        if icon is None:
+            return
+        x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
+        dest_x = x - round(icon.width / 2)
+        dest_y = y - round(icon.height / 2)
+        self._composite_clipped(self._image_dead, icon, dest_x, dest_y)
+        self._expand_dead_bbox(dest_x, dest_y, icon.size)
+
+    def advance_state(self, game_time: int, dt: float = 1.0) -> None:
+        """Pure-state fast-forward recording dead ships without PIL image work."""
+        evt = self._replay_data.events.get(game_time)
+        if evt is None or not evt.evt_vehicle:
+            return
+        player_info = self._replay_data.player_info
+        for vehicle in evt.evt_vehicle.values():
+            if vehicle.is_alive or vehicle.vehicle_id in self._deads:
+                continue
+            if self._renderer.dual_mode and vehicle.relation == 1:
+                continue
+            player = player_info.get(vehicle.player_id)
+            if player is None:
+                continue
+            ship = self._ships.get(player.ship_params_id)
+            if ship is None:
+                continue
+            self._deads.add(vehicle.vehicle_id)
+            self._pending_dead[vehicle.vehicle_id] = (vehicle, player, ship)
+
+    def flush_dead_overlay(self) -> None:
+        """Draws all dead ships queued during fast-forward onto ``_image_dead`` once."""
+        if not self._pending_dead:
+            return
+        for vehicle, player, ship in self._pending_dead.values():
+            self._stamp_dead_vehicle(vehicle, player, ship)
+        self._pending_dead.clear()
+
     def draw_dead(self, game_time: int, image: Image.Image) -> None:
         """Records newly sunk ships and composites the cached dead-ship overlay.
 
         Called at 1 Hz in ``draw_interval_base`` during native 60 FPS rendering, or
         inline from ``draw(..., draw_dead=True)`` in non-native / dual modes.
         """
+        if self._pending_dead:
+            self.flush_dead_overlay()
+
         player_info = self._replay_data.player_info
         evt_vehicles = self._replay_data.events[game_time].evt_vehicle
 
@@ -182,30 +317,8 @@ class LayerShipBase(LayerBase):
             if ship is None:
                 continue
 
-            if self._color:
-                relation = 0 if self._color == "green" else 1
-            else:
-                relation = player.relation
-
-            icon_name = self._ship_icon_name(
-                False,
-                vehicle.is_visible,
-                ship.get("species", "Cruiser"),
-                relation,
-                False,
-                vehicle.visibility_flag,
-                self._renderer.dual_mode,
-            )
-            angle = round(-vehicle.yaw * 2) / 2
-            icon = self._get_rotated_ship_icon(icon_name, angle)
-            if icon is None:
-                continue
-            x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
-            dest_x = x - round(icon.width / 2)
-            dest_y = y - round(icon.height / 2)
             self._deads.add(vehicle.vehicle_id)
-            self._image_dead.alpha_composite(icon, dest=(dest_x, dest_y))
-            self._expand_dead_bbox(dest_x, dest_y, icon.size)
+            self._stamp_dead_vehicle(vehicle, player, ship)
 
         if self._dead_bbox is not None:
             image.alpha_composite(
@@ -213,6 +326,26 @@ class LayerShipBase(LayerBase):
                 dest=self._dead_bbox[:2],
                 source=self._dead_bbox,
             )
+
+    def _get_dimmed_ship_icon(
+        self, icon_name: str, angle: float, depth_tier: int
+    ) -> Optional[Image.Image]:
+        key = (icon_name, angle, depth_tier)
+        if key in self._dimmed_icon_cache:
+            self._dimmed_icon_cache.move_to_end(key)
+            return self._dimmed_icon_cache[key]
+        base = self._get_rotated_ship_icon(icon_name, angle)
+        if base is None:
+            self._dimmed_icon_cache[key] = None
+            return None
+        scale = 0.70 if depth_tier <= 1 else 0.54
+        arr = np.array(base, copy=True)
+        arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * scale).astype(np.uint8)
+        dimmed = Image.fromarray(arr)
+        self._dimmed_icon_cache[key] = dimmed
+        if len(self._dimmed_icon_cache) > _DIMMED_ICON_CACHE_MAX:
+            self._dimmed_icon_cache.popitem(last=False)
+        return dimmed
 
     def draw(
         self,
@@ -277,6 +410,9 @@ class LayerShipBase(LayerBase):
 
         placed_rects: list[tuple[int, int, int, int]] = []
         overlap_step = max(6, self._renderer.px(12))
+        hide_labels = bool(getattr(self._renderer, "hide_labels", False))
+        self._rage_tick = (self._rage_tick + 1) % 24
+        pulse_idx = (self._rage_tick // 6) % 4
 
         for vehicle in sorted(evt_vehicles.values()):
             if self._renderer.dual_mode and vehicle.relation == 1:
@@ -330,7 +466,14 @@ class LayerShipBase(LayerBase):
                 self._renderer.dual_mode,
             )
             angle = round(-vehicle.yaw * 2) / 2
-            icon = self._get_rotated_ship_icon(icon_name, angle)
+            buoyancy = int(getattr(vehicle, "buoyancy_state", 0) or 0)
+            depth_tier = 0
+            if buoyancy > 0:
+                depth_tier = 1 if buoyancy == 1 else (2 if buoyancy <= 3 else 3)
+            if depth_tier > 0 and vehicle.is_visible:
+                icon = self._get_dimmed_ship_icon(icon_name, angle, depth_tier)
+            else:
+                icon = self._get_rotated_ship_icon(icon_name, angle)
             if icon is None:
                 continue
             x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
@@ -342,13 +485,15 @@ class LayerShipBase(LayerBase):
                     and not vehicle.visibility_flag
                     and is_in_view_range
                 ):
-                    image.alpha_composite(
+                    self._composite_clipped(
+                        image,
                         icon,
-                        dest=(x - round(icon.width / 2), y - round(icon.height / 2)),
+                        x - round(icon.width / 2),
+                        y - round(icon.height / 2),
                     )
                     continue
 
-            if vehicle.is_visible:
+            if vehicle.is_visible and not hide_labels:
                 edge_distance = self._renderer.px(34)
                 near_top = y <= edge_distance
                 c_y_pos = (
@@ -398,10 +543,36 @@ class LayerShipBase(LayerBase):
                         dest=(dest_x, dest_y),
                     )
 
-            image.alpha_composite(
+            # Golden pulsing outline for active Combat Instructions (rage mode)
+            if vehicle.is_visible and getattr(vehicle, "is_rage_mode", False):
+                halo_d = max(icon.width, icon.height) + max(6, self._renderer.px(8))
+                halo = _build_rage_halo(
+                    halo_d,
+                    pulse_idx,
+                    max(1, self._renderer.px(1.5)),
+                )
+                self._composite_clipped(
+                    image,
+                    halo,
+                    x - halo.width // 2,
+                    y - halo.height // 2,
+                )
+
+            self._composite_clipped(
+                image,
                 icon,
-                dest=(x - round(icon.width / 2), y - round(icon.height / 2)),
+                x - round(icon.width / 2),
+                y - round(icon.height / 2),
             )
+
+            # 3px side depth ladder bar for submerged submarines (no extra text line)
+            if depth_tier > 0 and vehicle.is_visible:
+                bar_w = max(3, self._renderer.px(3))
+                bar_h = max(9, self._renderer.px(11))
+                ladder = _build_depth_ladder(depth_tier, bar_w, bar_h)
+                lx = x + round(icon.width / 2) + max(1, self._renderer.px(2))
+                ly = y - ladder.height // 2
+                self._composite_clipped(image, ladder, lx, ly)
 
     def _expand_dead_bbox(self, x: int, y: int, size: tuple[int, int]) -> None:
         """Expands the cached dead-overlay bounding box with a sprite rect."""
