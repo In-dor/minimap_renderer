@@ -954,3 +954,47 @@ def test_dual_layer_timeline_helpers_and_unique_triggers_hook(tmp_path):
         out_hit,
     )
     assert out_hit == [{"time_sec": 120, "skill_id": 4278190080}]
+
+    # Real Wave 2C UniqueTrigger NamedTuple & EN talent-star glyph fallback
+    from renderer.data import UniqueTrigger
+    from renderer.report.cards.timeline import render_hp_timeline_card
+    from renderer.report.theme import ReportAssets
+
+    out_ut: list = []
+    _collect_owner_unique_triggers(
+        SimpleNamespace(
+            evt_unique_triggers=(
+                UniqueTrigger(vehicle_id=2, skill_id="UniqueSkillTriggerHealth1", sort_index=1),
+                UniqueTrigger(vehicle_id=999, skill_id="Other", sort_index=0),
+            )
+        ),
+        225,
+        {1, 2},
+        out_ut,
+    )
+    assert out_ut == [{"time_sec": 225, "skill_id": "UniqueSkillTriggerHealth1"}]
+
+    en_assets = ReportAssets(ResourceManager("15_11_0"), lang="en")
+    f_star = en_assets.font(10, "★")
+    assert f_star.getbbox("★") != f_star.getbbox("\ufffd")
+    canvas = Image.new("RGBA", (1100, HP_CARD_H + 20), (14, 24, 36, 255))
+    render_hp_timeline_card(
+        canvas,
+        10,
+        10,
+        1080,
+        HP_CARD_H,
+        {
+            "lang": "en",
+            "win_score": 1000,
+            "tactical": {
+                "hp_timeline": [(0, 100.0, 100.0), (225, 72.0, 61.0), (450, 50.0, 20.0)],
+                "score_timeline": [(0, 300, 300), (225, 550, 420), (450, 900, 510)],
+                "owner_dmg_timeline": [(0, 0.0), (225, 45000.0), (450, 98000.0)],
+                "owner_unique_triggers": out_ut,
+                "ally_alive_end": 8,
+                "enemy_alive_end": 4,
+            },
+        },
+        en_assets,
+    )

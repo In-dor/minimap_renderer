@@ -448,8 +448,9 @@ def render_hp_timeline_card(
                 outline=GOLD,
                 width=1,
             )
-            tw = ui_common.text_width("★", f_ev_micro)
-            draw.text((ex - tw // 2, strip_cy - 6), "★", fill=GOLD, font=f_ev_micro)
+            f_talent = assets.font(10, "★")
+            tw = ui_common.text_width("★", f_talent)
+            draw.text((ex - tw // 2, strip_cy - 6), "★", fill=GOLD, font=f_talent)
         elif kind == "cap":
             col = ALLY_GREEN if ev["relation"] == 0 else ENEMY_RED
             draw.line([(ex, strip_cy + 8), (ex, py1_top)], fill=(*col, 55), width=1)
