@@ -14,11 +14,13 @@ SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from renderer.report import generate_battle_report, parse_replay_report, render_battle_report_card
+from renderer.report import generate_battle_report  # noqa: E402
 
 
 def main():
-    parser = argparse.ArgumentParser(description="World of Warships 2.4K Battle Report Infographic Generator")
+    parser = argparse.ArgumentParser(
+        description="World of Warships 2.4K Battle Report Infographic Generator"
+    )
     parser.add_argument("replay", help="Path to .wowsreplay file")
     parser.add_argument("-o", "--output", default=None, help="Output path for -report.png image")
     args = parser.parse_args()
