@@ -386,9 +386,28 @@ def _sync_spaces(extract_root: Path, repo_root: Path, *, dry_run: bool = False) 
     spaces_script = repo_root / "maps" / "spaces.py"
     if spaces_script.is_file():
         subprocess.run([sys.executable, str(spaces_script)], cwd=str(repo_root), check=True)
-    if renderer_spaces.exists():
-        shutil.rmtree(renderer_spaces)
-    shutil.copytree(maps_spaces, renderer_spaces)
+    # Merge into renderer_spaces without deleting historical event maps removed from newer clients.
+    renderer_spaces.mkdir(parents=True, exist_ok=True)
+    existing_manifest_path = renderer_spaces / "manifest.json"
+    merged_manifest: dict[str, Any] = {}
+    if existing_manifest_path.is_file():
+        with open(existing_manifest_path, encoding="utf-8") as mf:
+            merged_manifest.update(json.load(mf))
+    new_manifest_path = maps_spaces / "manifest.json"
+    if new_manifest_path.is_file():
+        with open(new_manifest_path, encoding="utf-8") as mf:
+            merged_manifest.update(json.load(mf))
+    for root, _dirs, files in os.walk(maps_spaces):
+        rel = os.path.relpath(root, maps_spaces)
+        target_dir = renderer_spaces / rel if rel != "." else renderer_spaces
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            if fname in ("manifest.json", "__init__.py"):
+                continue
+            shutil.copy2(os.path.join(root, fname), target_dir / fname)
+    with open(existing_manifest_path, "w", encoding="utf-8", newline="\n") as mf:
+        json.dump(merged_manifest, mf, indent=1)
+        mf.write("\n")
 
 
 _LOCALE_DIR_CANDIDATES: dict[str, tuple[str, ...]] = {

@@ -96,16 +96,16 @@ if __name__ == "__main__":
 
         spaces_data[base_dir] = (minimap_w, space_w, scaling_w)
 
-        with open(os.path.join(root, "__init__.py"), "w") as f:
-            pass
+    manifest_path = os.path.join(os.path.dirname(__file__), "spaces", "manifest.json")
+    merged_spaces_data = {}
+    if os.path.isfile(manifest_path):
+        with open(manifest_path, encoding="utf-8") as f:
+            merged_spaces_data.update(json.load(f))
+    merged_spaces_data.update(spaces_data)
 
-    with open(os.path.join(os.path.dirname(__file__), "spaces",
-                           "manifest.json"), "w") as f:
-        json.dump(spaces_data, f, indent=1)
-
-    with open(os.path.join(os.path.dirname(__file__), "spaces",
-                           "__init__.py"), "w") as f:
-        pass
+    with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(merged_spaces_data, f, indent=1)
+        f.write("\n")
 
     LOGGER.info("Manifest created.")
     LOGGER.info(
