@@ -42,43 +42,56 @@ class LayerCounterBase(LayerBase):
         )
         self._y_positions: list[int] = []
         self._counter_numbers: dict[str, list] = {}
-        self._counter_name = self.damage_name_icon()
+        self._labels_img: Optional[Image.Image] = self._build_labels()
 
-    def damage_name_icon(self):
-        """Draws the damage name and icon permanently."""
-        assert self._renderer.minimap_bg
-        base = Image.new("RGBA", self._renderer.xy((125, 95)))
-        draw = ImageDraw.Draw(base)
+    def _build_labels(self) -> Image.Image:
+        """Pre-renders the static counter labels and icons without mutating minimap_bg."""
         space = self._renderer.px(12)
+        rows = []
         y_pos = 0
+        max_w = self._renderer.px(125)
+        max_h = self._renderer.px(95)
 
+        self._y_positions = []
         for counter in COUNTERS:
             _, name, filename, icon_y, offset_x = counter
-            icon = self._renderer.resman.load_image(
-                filename, path="counter_icons"
-            )
+            icon = self.load_image_fallback([filename], path="counter_icons")
             font = self._font_main if name == "DAMAGE" else self._font_com
             self._y_positions.append(y_pos + self._renderer.px(Y_POS))
             tw, th = font.getbbox(name)[2:]
-            draw.text((0, y_pos), name, COUNTER_COLOR, font)
-            base.alpha_composite(
-                icon,
-                (tw + self._renderer.px(offset_x), self._renderer.px(icon_y)),
-            )
+            icon_x = tw + self._renderer.px(offset_x)
+            icon_y_px = self._renderer.px(icon_y)
+            if icon is not None:
+                max_w = max(max_w, icon_x + icon.width)
+                max_h = max(max_h, icon_y_px + icon.height)
+            else:
+                max_w = max(max_w, tw)
+            rows.append((name, font, y_pos, icon, icon_x, icon_y_px))
             y_pos += th + space
-        self._renderer.minimap_bg.alpha_composite(
-            base, self._renderer.xy((X_POS, Y_POS))
-        )
+            max_h = max(max_h, y_pos)
+
+        base = Image.new("RGBA", (max(1, max_w), max(1, max_h)), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(base)
+        for name, font, row_y, icon, icon_x, icon_y_px in rows:
+            draw.text((0, row_y), name, COUNTER_COLOR, font)
+            if icon is not None:
+                base.alpha_composite(icon, (icon_x, icon_y_px))
+        return base
 
     def draw(self, game_time: int, image: Image.Image):
         """Draws the counters on the minimap image.
 
         Args:
             game_time (int): Game time. Used to sync. events.
-            image (Image.Image): Image where the capture are will be pasted on.
+            image (Image.Image): Image where the counters will be pasted on.
         """
+        if self._labels_img is not None:
+            image.alpha_composite(
+                self._labels_img, self._renderer.xy((X_POS, Y_POS))
+            )
+
         events = self._replay_data.events
-        damage_maps = events[game_time].evt_damage_maps
+        damage_maps = events[game_time].evt_damage_maps or {}
         y_positions = list(reversed(self._y_positions))
 
         for counter in COUNTERS:
@@ -87,7 +100,8 @@ class LayerCounterBase(LayerBase):
                 *_,
             ) = counter
             font = self._font_main if name == "Enemy" else self._font_com
-            dmg = int(sum(val[1] for val in damage_maps[name].values()))
+            entries = damage_maps.get(name) or {}
+            dmg = int(sum(val[1] for val in entries.values()))
             y_pos = y_positions.pop()
 
             if val := self._counter_numbers.get(name, None):
@@ -99,7 +113,7 @@ class LayerCounterBase(LayerBase):
 
             value = f"{dmg:,}".replace(",", " ")
             fw, fh = font.getbbox(value)[2:]
-            base = Image.new("RGBA", (fw, fh))
+            base = Image.new("RGBA", (max(1, fw), max(1, fh)))
             draw = ImageDraw.Draw(base)
             x_pos = image.width - base.width - self._renderer.px(24)
             draw.text((0, 0), value, COUNTER_COLOR, font)

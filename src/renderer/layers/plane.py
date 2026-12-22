@@ -61,6 +61,8 @@ class LayerPlaneBase(LayerBase):
                 plane.purpose,
                 plane.relation,
             )
+            if icon is None:
+                continue
             m1 = round(icon.width / 2)
             m2 = round(icon.height / 2)
             image.alpha_composite(icon, (x - m1, y - m2))
@@ -68,7 +70,7 @@ class LayerPlaneBase(LayerBase):
     @lru_cache
     def _get_plane_icon(
         self, owner_id: int, params_id: int, purpose: int, plane_relation: int
-    ) -> Image.Image:
+    ) -> Optional[Image.Image]:
         """Loads the plane icon from the resources.
 
         Args:
@@ -78,63 +80,80 @@ class LayerPlaneBase(LayerBase):
             plane_relation (int): Relation to the replay owner.
 
         Returns:
-            Image.Image: The image of the plane.
+            Optional[Image.Image]: The image of the plane.
         """
-        try:
-            player = self._vehicle_id_to_player[owner_id]
+        player = self._vehicle_id_to_player.get(owner_id)
+        upgrade = False
+        if player is not None:
             try:
                 upgrade = 22 in player.skills.AirCarrier
-            except IndexError:
+            except (IndexError, AttributeError, TypeError):
                 upgrade = False
-        except KeyError:
-            upgrade = False
-        ptype, ammo = self._planes[params_id]
+
+        plane_entry = self._planes.get(params_id, ("Auxiliary", None))
+        if isinstance(plane_entry, (list, tuple)) and len(plane_entry) >= 2:
+            ptype, ammo = plane_entry[0], plane_entry[1]
+        else:
+            ptype, ammo = "Auxiliary", None
 
         if self._color:
             relation = "ally" if self._color == "green" else "enemy"
         else:
-            relation = RELATION_NORMAL_STR[plane_relation]
+            relation = RELATION_NORMAL_STR.get(plane_relation, "enemy")
 
         icon_res = f"plane_icons.{relation}"
 
-        if purpose in [0, 1]:
+        if purpose in (0, 1):
             if ptype == "Dive":
-                filename = f"Dive_{ammo}.png"
-                icon = self._renderer.resman.load_image(
-                    filename, path=icon_res
-                )
+                candidates = [
+                    f"{ptype}_{ammo}.png",
+                    f"{ptype}.png",
+                    "Auxiliary.png",
+                    "Scout.png",
+                ]
             else:
-                filename = f"{ptype}.png"
-                icon = self._renderer.resman.load_image(
-                    filename, path=icon_res
-                )
-        elif purpose in [2, 3]:
+                candidates = [
+                    f"{ptype}.png",
+                    *([] if ammo is None else [f"{ptype}_{ammo}.png"]),
+                    "Auxiliary.png",
+                    "Scout.png",
+                ]
+        elif purpose in (2, 3):
             relation = "ally" if plane_relation == -1 else relation
             icon_res = f"plane_icons.{relation}"
-
             if purpose == 2 and upgrade:
-                icon = self._renderer.resman.load_image(
-                    "Cap_upgrade.png", path=icon_res
-                )
+                candidates = [
+                    "Cap_upgrade.png",
+                    "Cap.png",
+                    "Auxiliary.png",
+                    "Scout.png",
+                ]
             else:
-                icon = self._renderer.resman.load_image(
-                    "Cap.png", path=icon_res
-                )
+                candidates = ["Cap.png", "Auxiliary.png", "Scout.png"]
+        elif purpose == 6:
+            candidates = [
+                f"Airstrike_{ammo}.png",
+                f"{ptype}_{ammo}.png",
+                f"{ptype}.png",
+                "Auxiliary.png",
+                "Scout.png",
+            ]
         else:
-            if purpose == 6:
-                filename = f"Airstrike_{ammo}.png"
-                icon = self._renderer.resman.load_image(
-                    filename, path=icon_res
-                )
-            else:
-                filename = "Scout.png"
-                icon = self._renderer.resman.load_image(
-                    filename, path=icon_res
-                )
+            candidates = ["Scout.png", "Auxiliary.png"]
+
+        icon = self.load_image_fallback(candidates, path=icon_res)
+        if icon is None:
+            icon = self.load_image_fallback(
+                ["Auxiliary.png", "Scout.png"], path="plane_icons.ally"
+            )
+        if icon is None:
+            return None
 
         if purpose == 1:
-            icon_px = np.array(icon)
-            icon_px[icon_px[:, :, 3] == 255, 3] = 64
+            icon_px = np.array(icon, copy=True)
+            icon_px[:, :, 3] = (
+                icon_px[:, :, 3].astype(np.uint16) * 64 // 255
+            ).astype(np.uint8)
             icon = Image.fromarray(icon_px)
 
         return icon

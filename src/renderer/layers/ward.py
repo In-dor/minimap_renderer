@@ -1,7 +1,7 @@
+from typing import Optional
 from PIL import Image
 from renderer.base import LayerBase
 from renderer.render import Renderer
-from typing import Optional
 from renderer.data import ReplayData
 
 
@@ -14,10 +14,14 @@ SHIP_RADIUS = {
 TIER_RADIUS = {
     11: 4.0,
     10: 3.5,
+    9: 3.0,
     8: 3.0,
     7: 2.5,
     6: 2.5,
+    5: 2.5,
+    4: 2.0,
 }
+DEFAULT_WARD_RADIUS_BW = 60.0
 
 
 class LayerWardBase(LayerBase):
@@ -69,26 +73,37 @@ class LayerWardBase(LayerBase):
             if ward.relation == 1 and self._renderer.dual_mode:
                 continue
 
-            player = self._vehicle_id_to_player[ward.vehicle_id]
-            ship = self._ships[player.ship_params_id]
+            if ward.radius and ward.radius > 0:
+                r = self._renderer.get_scaled_r(float(ward.radius))
+            else:
+                player = self._vehicle_id_to_player.get(ward.vehicle_id)
+                ship = (
+                    self._ships.get(player.ship_params_id, {})
+                    if player is not None
+                    else {}
+                )
+                km = (
+                    SHIP_RADIUS.get(player.ship_params_id, 0.0)
+                    if player is not None
+                    else 0.0
+                )
+                if not km and ship:
+                    km = TIER_RADIUS.get(ship.get("level", 0), 0.0)
 
-            km = SHIP_RADIUS.get(player.ship_params_id, 0.0)
-            km = TIER_RADIUS.get(ship["level"], 0.0) if not km else km
+                bw = (km * 1000 / 30) if km > 0 else DEFAULT_WARD_RADIUS_BW
+                r = self._renderer.get_scaled_r(bw)
+
+                if player is not None:
+                    try:
+                        for sid in set(player.skills.AirCarrier).intersection(
+                            RADIUS_MOD
+                        ):
+                            r *= RADIUS_MOD[sid]
+                    except (IndexError, AttributeError, TypeError):
+                        pass
 
             x, y = self._renderer.get_scaled(ward.position)
-            m = km * 1000
-            bw = m / 30
-            r = self._renderer.get_scaled_r(bw)
-
-            try:
-                for sid in set(player.skills.AirCarrier).intersection(
-                    RADIUS_MOD
-                ):
-                    r *= RADIUS_MOD[sid]
-            except IndexError:
-                pass
-
-            w = h = round(r * 2)
+            w = h = max(2, round(r * 2))
 
             if self._color:
                 relation = (
@@ -96,13 +111,14 @@ class LayerWardBase(LayerBase):
                 )
             else:
                 relation = (
-                    "ward_ally" if ward.relation in [-1, 0] else "ward_enemy"
+                    "ward_ally" if ward.relation in (-1, 0) else "ward_enemy"
                 )
 
-            filename = relation
-            ward_image = self._renderer.resman.load_image(
-                f"{filename}.png", size=(w, h)
+            ward_image = self.load_image_fallback(
+                [f"{relation}.png", "ward_ally.png"], size=(w, h)
             )
+            if ward_image is None:
+                continue
 
             image.alpha_composite(
                 ward_image,

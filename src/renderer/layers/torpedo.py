@@ -3,7 +3,7 @@ from renderer.const import COLORS_NORMAL
 from renderer.render import Renderer
 from renderer.utils import flip_y
 from PIL import Image, ImageDraw
-from math import cos, sin, radians, degrees
+from math import ceil, cos, degrees, floor, radians, sin
 from typing import Optional, Union
 from renderer.data import AcousticTorpedo, ReplayData, Torpedo
 
@@ -93,12 +93,6 @@ class LayerTorpedoBase(LayerBase):
         if not events.evt_torpedo and not self._active_torpedoes:
             return
 
-        draw = (
-            draw_or_image
-            if isinstance(draw_or_image, ImageDraw.ImageDraw)
-            else ImageDraw.Draw(draw_or_image)
-        )
-
         if self._hits and self._active_torpedoes:
             intersection = self._hits.intersection(self._active_torpedoes)
             if intersection:
@@ -109,8 +103,9 @@ class LayerTorpedoBase(LayerBase):
 
         self._acoustic_ids.update(events.evt_acoustic_torpedo.keys())
 
+        dots: list[tuple[int, int, str, bool]] = []
+
         for sid, torpedo in events.evt_torpedo.items():
-            owner_id = torpedo.owner_id
             relation = self._relations.get(torpedo.owner_id, 1)
 
             x, y = self._renderer.get_scaled(
@@ -122,9 +117,9 @@ class LayerTorpedoBase(LayerBase):
             if self._color:
                 color = COLORS_NORMAL[0 if self._color == "green" else 1]
             else:
-                color = COLORS_NORMAL[relation]
+                color = COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
 
-            self._draw_torpedo_dot(draw, x, y, color, sid in self._acoustic_ids)
+            dots.append((x, y, color, sid in self._acoustic_ids))
         self._active_torpedoes.update(events.evt_torpedo)
         self._acoustic_torpedo_buf.update(events.evt_acoustic_torpedo)
 
@@ -148,7 +143,6 @@ class LayerTorpedoBase(LayerBase):
                     del self._acoustic_torpedo_buf[sid]
 
         for sid, active_torpedo in self._active_torpedoes.items():
-            owner_id = active_torpedo.owner_id
             relation = self._relations.get(active_torpedo.owner_id, 1)
             x1, y1 = flip_y(active_torpedo.origin)
             angle = active_torpedo.yaw
@@ -166,9 +160,40 @@ class LayerTorpedoBase(LayerBase):
             if self._color:
                 color = COLORS_NORMAL[0 if self._color == "green" else 1]
             else:
-                color = COLORS_NORMAL[relation]
+                color = COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
 
-            self._draw_torpedo_dot(draw, x, y, color, sid in self._acoustic_ids)
+            dots.append((x, y, color, sid in self._acoustic_ids))
             self._active_torpedoes[sid] = active_torpedo._replace(
                 origin=(x2, -y2)
             )
+
+        if not dots:
+            return
+
+        if isinstance(draw_or_image, ImageDraw.ImageDraw):
+            for x, y, color, is_acoustic in dots:
+                self._draw_torpedo_dot(draw_or_image, x, y, color, is_acoustic)
+            return
+
+        radius = max(2, self._renderer.px(2))
+        outline_w = max(1, self._renderer.px(1))
+        max_r = radius + max(1, self._renderer.px(2)) + outline_w + 1
+        min_x = min(d[0] for d in dots)
+        max_x = max(d[0] for d in dots)
+        min_y = min(d[1] for d in dots)
+        max_y = max(d[1] for d in dots)
+
+        left = max(0, floor(min_x) - max_r)
+        top = max(0, floor(min_y) - max_r)
+        right = min(draw_or_image.width, ceil(max_x) + max_r + 1)
+        bottom = min(draw_or_image.height, ceil(max_y) + max_r + 1)
+        if right <= left or bottom <= top:
+            return
+
+        overlay = Image.new("RGBA", (right - left, bottom - top), (0, 0, 0, 0))
+        overlay_draw = ImageDraw.Draw(overlay)
+        for x, y, color, is_acoustic in dots:
+            self._draw_torpedo_dot(
+                overlay_draw, x - left, y - top, color, is_acoustic
+            )
+        draw_or_image.alpha_composite(overlay, (left, top))

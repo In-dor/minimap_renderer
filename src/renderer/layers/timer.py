@@ -35,9 +35,9 @@ class LayerTimerBase(LayerBase):
     def draw(self, game_time: int, image: Image.Image):
         draw = ImageDraw.Draw(image)
         event = self._replay_data.events[game_time]
-        time_left = event.time_left
-        minutes, seconds = time_left // 60, time_left % 60
-        color = WARNING_COLOR if minutes <= 2 else NORMAL_COLOR
+        time_left = max(0, int(event.time_left))
+        minutes, seconds = divmod(time_left, 60)
+        color = WARNING_COLOR if time_left <= 120 else NORMAL_COLOR
 
         draw.text(
             self._renderer.xy((22, 15)),

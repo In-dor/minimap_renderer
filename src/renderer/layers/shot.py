@@ -57,14 +57,19 @@ class LayerShotBase(LayerBase):
         self._main_ammo: dict[int, set[int]] = {}
         for v in self._replay_data.player_info.values():
             spid = v.ship_params_id
-            scomp = v.ship_components
-            try:
-                main_list = self._ships[spid]["components"][scomp["artillery"]][
-                    "ammo_list"
-                ]
-                self._main_ammo[v.ship_id] = set(main_list)
-            except KeyError:
-                self._main_ammo[v.ship_id] = set()
+            scomp = v.ship_components or {}
+            ship_data = self._ships.get(spid, {})
+            artillery_key = scomp.get("artillery")
+            main_list = (
+                ship_data.get("components", {})
+                .get(artillery_key, {})
+                .get("ammo_list", ())
+            )
+            self._main_ammo[v.ship_id] = set(main_list)
+        self._relation_rgb = {
+            rel: ImageColor.getrgb(hex_c)[:3]
+            for rel, hex_c in COLORS_NORMAL.items()
+        }
         self._empties = 0
         self._hits: set[int] = set()
         self._projectile_phase: dict[int, float] = {}
@@ -98,8 +103,8 @@ class LayerShotBase(LayerBase):
                         shot.params_id,
                         x,
                         y,
-                        prev_x if prev_x else x,
-                        prev_y if prev_y else y,
+                        prev_x if prev_x is not None else x,
+                        prev_y if prev_y is not None else y,
                     )
                 )
                 prev_x, prev_y = x, y
@@ -129,7 +134,8 @@ class LayerShotBase(LayerBase):
             self._projectile_phase[sid] = phase
 
         projectiles.sort(
-            key=lambda o: self._projectiles_data[o[1]], reverse=True
+            key=lambda o: str(self._projectiles_data.get(o[1], "")),
+            reverse=True,
         )
 
         if not projectiles:
@@ -142,39 +148,37 @@ class LayerShotBase(LayerBase):
         lines = []
 
         for projectile in projectiles:
-            try:
-                cid, params_id, cx, cy, px, py = projectile
-                is_secondary = params_id not in self._main_ammo.get(cid, ())
+            cid, params_id, cx, cy, px, py = projectile
+            is_secondary = params_id not in self._main_ammo.get(cid, ())
 
-                if self._renderer.team_tracers:
-                    rel = self._relations[cid]
-                    if rel == 1 and self._renderer.dual_mode:
-                        continue
+            if self._renderer.team_tracers:
+                rel = self._relations.get(cid)
+                if rel is None:
+                    continue
+                if rel == 1 and self._renderer.dual_mode:
+                    continue
 
-                    if self._color:
-                        base_c = COLORS_NORMAL[
-                            0 if self._color == "green" else 1
-                        ]
-                    else:
-                        base_c = COLORS_NORMAL[self._relations[cid]]
-
-                    rgb = ImageColor.getrgb(base_c)
-                    if is_secondary:
-                        has_secondary = True
-                        color = (*rgb[:3], 85)
-                    else:
-                        color = (*rgb[:3], 255)
+                if self._color:
+                    rgb = self._relation_rgb[0 if self._color == "green" else 1]
                 else:
-                    shell_type = self._projectiles_data[params_id]
-                    if is_secondary:
-                        has_secondary = True
-                        color = SECONDARY_SHELL_COLORS[shell_type]
-                    else:
-                        color = OPAQUE_SHELL_COLORS[shell_type]
+                    rgb = self._relation_rgb.get(rel, self._relation_rgb[1])
 
-                lines.append((cx, cy, px, py, color))
-            except KeyError:
-                pass
+                if is_secondary:
+                    has_secondary = True
+                    color = (*rgb, 85)
+                else:
+                    color = (*rgb, 255)
+            else:
+                shell_type = self._projectiles_data.get(params_id)
+                if not isinstance(shell_type, str) or shell_type not in SHELL_COLORS:
+                    continue
+                if is_secondary:
+                    has_secondary = True
+                    color = SECONDARY_SHELL_COLORS[shell_type]
+                else:
+                    color = OPAQUE_SHELL_COLORS[shell_type]
+
+            lines.append((cx, cy, px, py, color))
 
         if not lines:
             return

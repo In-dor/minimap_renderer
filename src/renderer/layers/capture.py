@@ -27,7 +27,9 @@ class LayerCaptureBase(LayerBase):
         self._replay_data = (
             replay_data if replay_data else self._renderer.replay_data
         )
-        self._owner = self._replay_data.player_info[self._replay_data.owner_id]
+        self._owner = self._replay_data.player_info.get(
+            self._replay_data.owner_id
+        )
         self._generated_caps: dict[
             int, tuple[Image.Image, tuple[int, int], int]
         ] = {}
@@ -54,44 +56,64 @@ class LayerCaptureBase(LayerBase):
 
             x, y = self._renderer.get_scaled(cp.position)
             radius = self._renderer.get_scaled_r(cp.radius)
-            w = h = round(radius * 2)
+            w = h = max(2, round(radius * 2))
             cp_area = self._get_capture_area(cp.relation, (w, h))
+            if cp_area is None:
+                continue
 
             if cp.control_point_type == 5:
                 icon_name = "flag.png"
             else:
                 icon_name = f"lettered_{count}.png"
 
-            relation_str = RELATION_NORMAL_STR[cp.relation]
-            icon = self._renderer.resman.load_image(
-                icon_name, path=f"cap_icons.{relation_str}"
+            relation_str = RELATION_NORMAL_STR.get(cp.relation, "self")
+            icon = self.load_image_fallback(
+                [icon_name, "flag.png"], path=f"cap_icons.{relation_str}"
             )
+            cp_color = COLORS_NORMAL.get(cp.relation, COLORS_NORMAL[-1])
 
-            if cp.has_invaders and cp.invader_team != -1:
+            if (
+                cp.has_invaders
+                and cp.invader_team != -1
+                and self._owner is not None
+            ):
                 if cp.invader_team == self._owner.team_id:
-                    from_color = COLORS_NORMAL[cp.relation]
+                    from_color = cp_color
                     to_color = COLORS_NORMAL[0]
                 else:
-                    from_color = COLORS_NORMAL[cp.relation]
+                    from_color = cp_color
                     to_color = COLORS_NORMAL[1]
                 progress = self._get_progress(
                     from_color, to_color, cp.progress
                 )
             else:
-                normal = self._renderer.resman.load_image("cap_normal.png")
-                from_color = "#000000"
-                to_color = COLORS_NORMAL[cp.relation]
-                progress = replace_color(normal, from_color, to_color)
+                normal = self.load_image_fallback(["cap_normal.png"])
+                if normal is not None:
+                    progress = replace_color(normal, "#000000", cp_color)
+                else:
+                    progress = None
 
-            px = round(cp_area.width / 2 - progress.width / 2) + self._renderer.px(1)
-            py = round(cp_area.height / 2 - progress.height / 2) + self._renderer.px(1)
+            if progress is not None:
+                px = (
+                    round(cp_area.width / 2 - progress.width / 2)
+                    + self._renderer.px(1)
+                )
+                py = (
+                    round(cp_area.height / 2 - progress.height / 2)
+                    + self._renderer.px(1)
+                )
+                cp_area.alpha_composite(progress, (px, py))
 
-            cp_area.alpha_composite(progress, (px, py))
-
-            ix = round(cp_area.width / 2 - icon.width / 2) + self._renderer.px(1)
-            iy = round(cp_area.height / 2 - icon.height / 2) + self._renderer.px(1)
-
-            cp_area.alpha_composite(icon, (ix, iy))
+            if icon is not None:
+                ix = (
+                    round(cp_area.width / 2 - icon.width / 2)
+                    + self._renderer.px(1)
+                )
+                iy = (
+                    round(cp_area.height / 2 - icon.height / 2)
+                    + self._renderer.px(1)
+                )
+                cp_area.alpha_composite(icon, (ix, iy))
 
             cx = round(x - cp_area.width / 2)
             cy = round(y - cp_area.height / 2)
@@ -104,7 +126,9 @@ class LayerCaptureBase(LayerBase):
 
             image.alpha_composite(cp_area, (cx, cy))
 
-    def _get_capture_area(self, relation: int, size: tuple) -> Image.Image:
+    def _get_capture_area(
+        self, relation: int, size: tuple
+    ) -> Optional[Image.Image]:
         """Loads the proper capture area image from the resources.
 
         Args:
@@ -112,16 +136,18 @@ class LayerCaptureBase(LayerBase):
             size (tuple): size of the image.
 
         Returns:
-            Image.Image: Image of the capture area, resized.
+            Optional[Image.Image]: Image of the capture area, resized.
         """
         relation_to_str = {-1: "neutral", 0: "ally", 1: "enemy"}
-        filename = f"cap_{relation_to_str[relation]}.png"
-        return self._renderer.resman.load_image(
-            filename, size=size, readonly=False
+        filename = f"cap_{relation_to_str.get(relation, 'neutral')}.png"
+        return self.load_image_fallback(
+            [filename, "cap_neutral.png"], size=size, readonly=False
         )
 
     @lru_cache
-    def _get_progress(self, from_color: str, to_color: str, percent: float):
+    def _get_progress(
+        self, from_color: str, to_color: str, percent: float
+    ) -> Optional[Image.Image]:
         """Gets the diamond progress `bar` from the resources and properly
         color it depending from the colors and percentage provided.
 
@@ -131,22 +157,25 @@ class LayerCaptureBase(LayerBase):
             percent (float): Percentage of the progress. 0.0 to 1.0
 
         Returns:
-            Image.Image: Diamond progress `bar` image.
+            Optional[Image.Image]: Diamond progress `bar` image.
         """
-        pd = self._renderer.resman.load_image("cap_invaded.png")
+        pd = self.load_image_fallback(["cap_invaded.png"])
+        if pd is None:
+            return None
 
+        clamped = max(0.0, min(1.0, float(percent)))
         bg_diamond = replace_color(pd, "#000000", from_color)
         fg_diamond = replace_color(pd, "#000000", to_color)
-        mask = Image.new("RGBA", pd.size)
-        mask_draw = ImageDraw.Draw(mask, "RGBA")
+        mask = Image.new("L", pd.size, 0)
+        mask_draw = ImageDraw.Draw(mask)
         mask_draw.pieslice(
             (
                 (0, 0),
                 (pd.width - 1, pd.height - 1),
             ),
             start=-90,
-            end=(-90 + 360 * percent),
-            fill="black",
+            end=(-90 + 360 * clamped),
+            fill=255,
         )
         bg_diamond.paste(fg_diamond, mask=mask)
         return bg_diamond

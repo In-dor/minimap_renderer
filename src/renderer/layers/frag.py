@@ -36,13 +36,17 @@ class LayerFragBase(LayerBase):
         self._vehicle_id_to_building = {
             v.id: v for k, v in self._buildings.items()
         }
-        self._allies = [
-            p.ship_id for p in self._players.values() if p.relation in [-1, 0]
-        ]
-        self._allies.extend(
-            p.id for p in self._buildings.values() if p.relation in [-1, 0]
+        self._allies: set[int] = {
+            p.ship_id for p in self._players.values() if p.relation in (-1, 0)
+        }
+        self._allies.update(
+            p.id for p in self._buildings.values() if p.relation in (-1, 0)
         )
         self._generated_lines: dict[tuple, Image.Image] = {}
+        self._last_frag_count: int = -1
+        self._panel_cache: Optional[Image.Image] = None
+        self._panel_pos: Optional[tuple[int, int]] = None
+        self._panel_meta: Optional[tuple[tuple[int, int], bool]] = None
 
     def draw(self, game_time: int, image: Image.Image):
         """Draws the frags on the image.
@@ -52,89 +56,91 @@ class LayerFragBase(LayerBase):
             image (Image.Image): The image where the logs will be drawn into.
         """
         evt_flag = self._replay_data.events[game_time].evt_frag
-        self._frags.extend(evt_flag)
+        if evt_flag:
+            self._frags.extend(evt_flag)
 
-        if not getattr(self._renderer, "enable_chat", True):
-            y_pos = self._renderer.px(838)
-        else:
-            y_pos = self._renderer.px(744)
+        if not self._frags:
+            return
+
+        enable_chat = getattr(self._renderer, "enable_chat", True)
+        cur_count = len(self._frags)
+        meta = (image.size, enable_chat)
+        if cur_count == self._last_frag_count and meta == self._panel_meta:
+            if self._panel_cache is not None and self._panel_pos is not None:
+                image.alpha_composite(self._panel_cache, self._panel_pos)
+            return
+
+        panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        y_pos = self._renderer.px(744 if enable_chat else 838)
         min_y = self._renderer.px(540)
+        usernames = getattr(self._renderer, "usernames", {})
 
         for frag in reversed(self._frags[-5:]):
             is_fragger_building = False
             is_killed_building = False
 
-            try:
-                fragger_info = self._vehicle_id_to_player[frag.fragger_id]
-            except KeyError:
-                fragger_info = self._vehicle_id_to_building[frag.fragger_id]
-                is_fragger_building = True
+            fragger_info = self._vehicle_id_to_player.get(frag.fragger_id)
+            if fragger_info is None:
+                fragger_info = self._vehicle_id_to_building.get(frag.fragger_id)
+                is_fragger_building = fragger_info is not None
 
-            try:
-                killed_info = self._vehicle_id_to_player[frag.killed_id]
-            except KeyError:
-                killed_info = self._vehicle_id_to_building[frag.killed_id]
-                is_killed_building = True
+            killed_info = self._vehicle_id_to_player.get(frag.killed_id)
+            if killed_info is None:
+                killed_info = self._vehicle_id_to_building.get(frag.killed_id)
+                is_killed_building = killed_info is not None
+
+            if fragger_info is None or killed_info is None:
+                continue
 
             frag_entry = DEATH_TYPES.get(frag.death_type, DEATH_TYPES[0])
             frag_fname = f"{frag_entry['icon']}.png"
-            try:
-                death_icon = self._renderer.resman.load_image(
-                    frag_fname, path="frag_icons"
-                )
-            except (FileNotFoundError, ModuleNotFoundError):
-                death_icon = self._renderer.resman.load_image(
-                    "frags.png", path="frag_icons"
-                )
-
-            if self._renderer.anon:
-                fr_name = self._renderer.usernames[fragger_info.id]
-                kd_name = self._renderer.usernames[killed_info.id]
-
-                if fragger_info.clan_tag:
-                    fr_ctag = "#" * len(fragger_info.clan_tag)
-                else:
-                    fr_ctag = ""
-
-                if killed_info.clan_tag:
-                    kd_ctag = "#" * len(killed_info.clan_tag)
-                else:
-                    kd_ctag = ""
-
-                if fragger_info.relation == -1:
-                    fr_name = fragger_info.name
-
-                if killed_info.relation == -1:
-                    kd_name = killed_info.name
-            else:
-                fr_name = fragger_info.name
-                kd_name = killed_info.name
-                fr_ctag = fragger_info.clan_tag
-                kd_ctag = killed_info.clan_tag
-
-            try:
-                f_ship = self._ships[fragger_info.ship_params_id]
-                f_name = f_ship["name"]
-                f_species = f_ship["species"]
-                f_level = f_ship["level"]
-            except KeyError:
-                f_name, f_species, f_level = "", "", 0
-
-            try:
-                k_ship = self._ships[killed_info.ship_params_id]
-                k_name = k_ship["name"]
-                k_species = k_ship["species"]
-                k_level = k_ship["level"]
-            except KeyError:
-                k_name, k_species, k_level = "", "", 0
-
-            line = []
+            death_icon = self.load_image_fallback(
+                [frag_fname, "frags.png"], path="frag_icons"
+            )
 
             if is_fragger_building:
                 fr_name = "FORT"
+                fr_ctag = ""
+            elif self._renderer.anon:
+                fr_name = usernames.get(fragger_info.id, fragger_info.name)
+                fr_ctag = (
+                    "#" * len(fragger_info.clan_tag)
+                    if fragger_info.clan_tag
+                    else ""
+                )
+            else:
+                fr_name = fragger_info.name
+                fr_ctag = fragger_info.clan_tag
 
             if is_killed_building:
                 kd_name = "FORT"
+                kd_ctag = ""
+            elif self._renderer.anon:
+                kd_name = usernames.get(killed_info.id, killed_info.name)
+                kd_ctag = (
+                    "#" * len(killed_info.clan_tag)
+                    if killed_info.clan_tag
+                    else ""
+                )
+            else:
+                kd_name = killed_info.name
+                kd_ctag = killed_info.clan_tag
+
+            f_ship = self._ships.get(fragger_info.ship_params_id)
+            if f_ship is not None:
+                f_name = f_ship.get("name", "")
+                f_species = f_ship.get("species", "")
+                f_level = f_ship.get("level", 0)
+            else:
+                f_name, f_species, f_level = "", "", 0
+
+            k_ship = self._ships.get(killed_info.ship_params_id)
+            if k_ship is not None:
+                k_name = k_ship.get("name", "")
+                k_species = k_ship.get("species", "")
+                k_level = k_ship.get("level", 0)
+            else:
+                k_name, k_species, k_level = "", "", 0
 
             f_tier = (
                 TIER_ROMAN[f_level - 1]
@@ -147,109 +153,72 @@ class LayerFragBase(LayerBase):
                 else ""
             )
 
-            if frag.fragger_id in self._allies:
-                if fr_ctag:
-                    line.append((f"[{fr_ctag}]{fr_name}", COLORS_NORMAL[0]))
-                else:
-                    line.append((fr_name, COLORS_NORMAL[0]))
+            # Evaluate fragger and killed team sides independently so self-sinks
+            # and team kills retain accurate faction coloring and icons.
+            fr_is_ally = frag.fragger_id in self._allies
+            kd_is_ally = frag.killed_id in self._allies
+            fr_color = COLORS_NORMAL[0] if fr_is_ally else COLORS_NORMAL[1]
+            kd_color = COLORS_NORMAL[0] if kd_is_ally else COLORS_NORMAL[1]
+            fr_side, fr_rot = ("ally", -90) if fr_is_ally else ("enemy", 90)
+            kd_side, kd_rot = ("ally", -90) if kd_is_ally else ("enemy", 90)
 
-                line.append(5)
+            line: list = []
+            line.append(
+                (f"[{fr_ctag}]{fr_name}" if fr_ctag else fr_name, fr_color)
+            )
+            line.append(5)
 
-                if not is_fragger_building:
+            if not is_fragger_building:
+                f_icon = self.load_image_fallback(
+                    [f"{f_species}_{fr_side}.png", f"Cruiser_{fr_side}.png"],
+                    rot=fr_rot,
+                    path="ship_icons",
+                )
+                if f_icon is not None:
                     line.append(
-                        (
-                            self._renderer.resman.load_image(
-                                f"{f_species}_ally.png",
-                                rot=-90,
-                                path="ship_icons",
-                            ),
-                            4,
-                            1,
-                        )
+                        (f_icon, 4, 1, f"ship:{f_species}:{fr_side}")
                     )
                     line.append(5)
-                    line.append((f_tier, COLORS_NORMAL[0]))
+                if f_tier:
+                    line.append((f_tier, fr_color))
                     line.append(5)
-                    line.append((f_name, COLORS_NORMAL[0]))
+                if f_name:
+                    line.append((f_name, fr_color))
                     line.append(5)
-                line.append((death_icon, -3, 1))
-                line.append("after")
-                line.append(5)
 
-                if kd_ctag:
-                    line.append((f"[{kd_ctag}]{kd_name}", COLORS_NORMAL[1]))
-                else:
-                    line.append((kd_name, COLORS_NORMAL[1]))
+            if death_icon is not None:
+                line.append(
+                    (
+                        death_icon,
+                        -3,
+                        1,
+                        f"death:{frag.death_type}:{frag_fname}",
+                    )
+                )
+            line.append("after")
+            line.append(5)
 
-                line.append(5)
-                if not is_killed_building:
+            line.append(
+                (f"[{kd_ctag}]{kd_name}" if kd_ctag else kd_name, kd_color)
+            )
+            line.append(5)
+
+            if not is_killed_building:
+                k_icon = self.load_image_fallback(
+                    [f"{k_species}_{kd_side}.png", f"Cruiser_{kd_side}.png"],
+                    rot=kd_rot,
+                    path="ship_icons",
+                )
+                if k_icon is not None:
                     line.append(
-                        (
-                            self._renderer.resman.load_image(
-                                f"{k_species}_enemy.png",
-                                rot=90,
-                                path="ship_icons",
-                            ),
-                            4,
-                            1,
-                        )
+                        (k_icon, 4, 1, f"ship:{k_species}:{kd_side}")
                     )
                     line.append(5)
-                    line.append((k_tier, COLORS_NORMAL[1]))
+                if k_tier:
+                    line.append((k_tier, kd_color))
                     line.append(5)
-                    line.append((k_name, COLORS_NORMAL[1]))
-            else:
-                if fr_ctag:
-                    line.append((f"[{fr_ctag}]{fr_name}", COLORS_NORMAL[1]))
-                else:
-                    line.append((fr_name, COLORS_NORMAL[1]))
-
-                line.append(5)
-
-                if not is_fragger_building:
-                    line.append(
-                        (
-                            self._renderer.resman.load_image(
-                                f"{f_species}_enemy.png",
-                                rot=90,
-                                path="ship_icons",
-                            ),
-                            4,
-                            1,
-                        )
-                    )
-                    line.append(5)
-                    line.append((f_tier, COLORS_NORMAL[1]))
-                    line.append(5)
-                    line.append((f_name, COLORS_NORMAL[1]))
-                    line.append(5)
-                line.append((death_icon, -3, 1))
-                line.append("after")
-                line.append(5)
-
-                if kd_ctag:
-                    line.append((f"[{kd_ctag}]{kd_name}", COLORS_NORMAL[0]))
-                else:
-                    line.append((kd_name, COLORS_NORMAL[0]))
-
-                line.append(5)
-
-                if not is_killed_building:
-                    line.append(
-                        (
-                            self._renderer.resman.load_image(
-                                f"{k_species}_ally.png",
-                                rot=-90,
-                                path="ship_icons",
-                            ),
-                            4,
-                            1,
-                        )
-                    )
-                    line.append(5)
-                    line.append((k_tier, COLORS_NORMAL[0]))
-                    line.append(5)
-                    line.append((k_name, COLORS_NORMAL[0]))
+                if k_name:
+                    line.append((k_name, kd_color))
 
             built_imgs = list(self.build(line))
             needed_h = sum(im.height for im in built_imgs)
@@ -257,8 +226,19 @@ class LayerFragBase(LayerBase):
                 break
             for img in built_imgs:
                 y_pos -= img.height
-                x_pos = (image.width - self._renderer.px(24)) - img.width
-                image.alpha_composite(img, (x_pos, y_pos))
+                x_pos = (panel.width - self._renderer.px(24)) - img.width
+                panel.alpha_composite(img, (x_pos, y_pos))
+
+        bbox = panel.getbbox()
+        self._last_frag_count = cur_count
+        self._panel_meta = meta
+        if bbox is not None:
+            self._panel_cache = panel.crop(bbox)
+            self._panel_pos = (bbox[0], bbox[1])
+            image.alpha_composite(self._panel_cache, self._panel_pos)
+        else:
+            self._panel_cache = None
+            self._panel_pos = None
 
     def _hash(self, line):
         """Returns an immutable cache key for the line."""
@@ -307,7 +287,7 @@ class LayerFragBase(LayerBase):
                     str_w = bbox[2] - bbox[0]
                     total_width += str_w
                     part.append(el)
-                case (a, b, c) if isinstance(a, Image.Image) and isinstance(
+                case (a, b, c, *_) if isinstance(a, Image.Image) and isinstance(
                     b, int
                 ) and isinstance(c, int):
                     a_fit = self._fit_icon(a, c)
@@ -321,8 +301,8 @@ class LayerFragBase(LayerBase):
 
         is_long = total_width > self._renderer.px(516)
 
-        part_a = parts[0]
-        part_b = parts[1]
+        part_a = parts.get(0, [])
+        part_b = parts.get(1, [])
 
         if not is_long:
             part_a.extend(part_b)
@@ -353,7 +333,7 @@ class LayerFragBase(LayerBase):
                     ty = (line_h - str_h) // 2 - bbox[1]
                     base_draw.text((pos_x - bbox[0], ty), a, b, font)
                     pos_x += str_w
-                case (a, b, c) if isinstance(a, Image.Image) and isinstance(
+                case (a, b, c, *_) if isinstance(a, Image.Image) and isinstance(
                     b, int
                 ) and isinstance(c, int):
                     a_fit = self._fit_icon(a, c)

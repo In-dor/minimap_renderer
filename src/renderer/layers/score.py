@@ -82,14 +82,13 @@ class LayerScoreBase(LayerBase):
 
         rot = -90 if side == "ally" else 90
         suffix = side if is_alive else "dead"
-        try:
-            icon = self._renderer.resman.load_image(
-                f"{species}_{suffix}.png", rot=rot, path="ship_icons"
-            )
-        except (FileNotFoundError, ModuleNotFoundError):
-            icon = self._renderer.resman.load_image(
-                f"Cruiser_{suffix}.png", rot=rot, path="ship_icons"
-            )
+        icon = self.load_image_fallback(
+            [f"{species}_{suffix}.png", f"Cruiser_{suffix}.png"],
+            rot=rot,
+            path="ship_icons",
+        )
+        if icon is None:
+            icon = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
         if icon.size != (target_w, target_h):
             icon = icon.resize((target_w, target_h), Image.Resampling.LANCZOS)
         if not is_alive:
@@ -142,11 +141,17 @@ class LayerScoreBase(LayerBase):
                 ally_states,
                 key=lambda item: (SPECIES_RANK.get(item[0], 99), 0 if not item[1] else 1),
             )
-            total_w = (n_ally - 1) * step + icon_w
-            start_x = int(x2) - pad - total_w
+            max_slots = max(1, (avail_w - icon_w) // step + 1) if avail_w >= icon_w else 1
+            if len(ordered) > max_slots:
+                ordered = ordered[-max_slots:]
+            total_w = (len(ordered) - 1) * step + icon_w
+            start_x = max(int(x1) + pad, int(x2) - pad - total_w)
             for idx, (species, is_alive) in enumerate(ordered):
+                ix = start_x + idx * step
+                if ix + icon_w > int(x2) - pad + 1:
+                    break
                 ic = self._get_fleet_icon(species, "ally", is_alive, icon_w, icon_h)
-                strip.alpha_composite(ic, (start_x + idx * step, iy))
+                strip.alpha_composite(ic, (ix, iy))
 
         # Enemy fleet strip (right bar, left-aligned inward mirrored: SS, DD, CA, BB, CV)
         if enemy_states:
@@ -167,10 +172,16 @@ class LayerScoreBase(LayerBase):
                 enemy_states,
                 key=lambda item: (-SPECIES_RANK.get(item[0], 99), 0 if item[1] else 1),
             )
+            max_slots = max(1, (avail_w - icon_w) // step + 1) if avail_w >= icon_w else 1
+            if len(ordered) > max_slots:
+                ordered = ordered[:max_slots]
             start_x = int(x3) + pad
             for idx, (species, is_alive) in enumerate(ordered):
+                ix = start_x + idx * step
+                if ix + icon_w > int(x4) - pad + 1:
+                    break
                 ic = self._get_fleet_icon(species, "enemy", is_alive, icon_w, icon_h)
-                strip.alpha_composite(ic, (start_x + idx * step, iy))
+                strip.alpha_composite(ic, (ix, iy))
 
         self._fleet_strip_sig = sig
         self._fleet_strip_img = strip
@@ -186,8 +197,10 @@ class LayerScoreBase(LayerBase):
         Returns:
             tuple[str, str]: The formatted time.
         """
-        if time_to_win == -1:
+        if time_to_win is None or time_to_win < 0:
             return "--", "--"
+        if time_to_win >= 6000:
+            return "99", "59"
 
         minutes, seconds = int(time_to_win // 60), int(time_to_win % 60)
         return f"{minutes:02d}", f"{seconds:02d}"
@@ -200,15 +213,17 @@ class LayerScoreBase(LayerBase):
             image (Image.Image): _description_
         """
         evt = self._replay_data.events[game_time]
-        evt_score = evt.evt_score
+        evt_score = evt.evt_score or {}
         base = self._base.copy()
 
-        sc1 = evt_score[0]
-        sc2 = evt_score[1]
+        sc1_obj = evt_score.get(0)
+        sc2_obj = evt_score.get(1)
+        score1 = sc1_obj.score if sc1_obj is not None else 0
+        score2 = sc2_obj.score if sc2_obj is not None else 0
 
         win_score = max(1, self._replay_data.game_win_score)
-        per1 = max(0.0, min(1.0, 1 - sc1.score / win_score))
-        per2 = max(0.0, min(1.0, 1 - sc2.score / win_score))
+        per1 = max(0.0, min(1.0, 1 - score1 / win_score))
+        per2 = max(0.0, min(1.0, 1 - score2 / win_score))
 
         draw = ImageDraw.Draw(base)
         mid = base.width / 2
@@ -217,7 +232,7 @@ class LayerScoreBase(LayerBase):
         y1 = self._renderer.px(4)
         y2 = self._renderer.px(34)
 
-        st = f"{sc1.score} : {sc2.score}"
+        st = f"{score1} : {score2}"
         draw.text(
             (mid, round((y1 + y2) / 2)),
             text=st,

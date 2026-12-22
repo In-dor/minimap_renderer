@@ -53,51 +53,58 @@ class LayerMarkersBase(LayerBase):
             if self._renderer.dual_mode and vehicle.relation == 1:
                 continue
 
-            player = self._replay_data.player_info[vehicle.player_id]
-            abilities = self._abilities[player.ship_params_id]
-            id_to_subtype = abilities["id_to_subtype"]
-            id_to_index = abilities["id_to_index"]
+            ac = self._renderer.conman.active_consumables.get(
+                vehicle.vehicle_id, None
+            )
+            if not ac or not vehicle.is_visible or not vehicle.is_alive:
+                continue
+
+            player = self._replay_data.player_info.get(vehicle.player_id)
+            if player is None:
+                continue
+            abilities = self._abilities.get(player.ship_params_id)
+            if not isinstance(abilities, dict):
+                continue
+            id_to_subtype = abilities.get("id_to_subtype") or {}
+            id_to_index = abilities.get("id_to_index") or {}
             x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
 
-            if ac := self._renderer.conman.active_consumables.get(
-                vehicle.vehicle_id, None
-            ):
-                if not vehicle.is_visible or not vehicle.is_alive:
-                    continue
+            if self._color:
+                color = (
+                    COLORS_NORMAL[0] if self._color == "green" else COLORS_NORMAL[1]
+                )
+            else:
+                color = COLORS_NORMAL.get(vehicle.relation, COLORS_NORMAL[1])
 
-                if self._color:
-                    color = (
-                        COLORS_NORMAL[0] if self._color == "green" else COLORS_NORMAL[1]
+            for aid in {10, 11, 12, 13}.intersection(ac):
+                idx_val = id_to_index.get(aid, id_to_index.get(str(aid)))
+                sub_val = id_to_subtype.get(aid, id_to_subtype.get(str(aid)))
+                if idx_val is None or sub_val is None:
+                    continue
+                name = f"{idx_val}.{sub_val}"
+                ab_entry = abilities.get(name)
+                if not isinstance(ab_entry, dict):
+                    continue
+                dist_ship_bw = ab_entry.get("distShip", 0)
+                if not dist_ship_bw or dist_ship_bw <= 0:
+                    continue
+                w = h = max(2, round(self._renderer.get_scaled_r(dist_ship_bw) * 2))
+
+                if "Sonar" in str(idx_val) or aid in (10, 11):
+                    per = dist_ship_bw / 200
+                    dash = max(8, round(30 * per))
+                    shape = self._draw_arc_aa(
+                        (w, h), color, dash=dash,
+                        width=max(1, self._renderer.px(2)),
                     )
                 else:
-                    color = COLORS_NORMAL[vehicle.relation]
-
-                for aid in {10, 11, 12, 13}.intersection(ac):
-                    idx_val = id_to_index.get(aid, id_to_index.get(str(aid)))
-                    sub_val = id_to_subtype.get(aid, id_to_subtype.get(str(aid)))
-                    if idx_val is None or sub_val is None:
-                        continue
-                    name = f"{idx_val}.{sub_val}"
-                    if name not in abilities or "distShip" not in abilities[name]:
-                        continue
-                    dist_ship_bw = abilities[name]["distShip"]
-                    w = h = max(2, round(self._renderer.get_scaled_r(dist_ship_bw) * 2))
-
-                    if "Sonar" in idx_val or aid in (10, 11):
-                        per = dist_ship_bw / 200
-                        dash = max(8, round(30 * per))
-                        shape = self._draw_arc_aa(
-                            (w, h), color, dash=dash,
-                            width=max(1, self._renderer.px(2)),
-                        )
-                    else:
-                        shape = self._draw_ellipse_aa(
-                            (w, h), color,
-                            width=max(1, self._renderer.px(2)),
-                        )
-                    image.alpha_composite(
-                        shape, (x - shape.width // 2, y - shape.height // 2)
+                    shape = self._draw_ellipse_aa(
+                        (w, h), color,
+                        width=max(1, self._renderer.px(2)),
                     )
+                image.alpha_composite(
+                    shape, (x - shape.width // 2, y - shape.height // 2)
+                )
 
     @lru_cache
     def _draw_arc_aa(

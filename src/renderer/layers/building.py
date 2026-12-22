@@ -33,24 +33,19 @@ class LayerBuildingBase(LayerBase):
         )
 
     def draw(self, game_time: int, image: Image.Image):
-        if not self._replay_data.events[game_time].evt_building:
+        evt_building = self._replay_data.events[game_time].evt_building
+        if not evt_building:
             return
 
-        for b_id, building in self._replay_data.events[
-            game_time
-        ].evt_building.items():
-            bi = self._replay_data.building_info[b_id]
-            species = self._buildings[bi.params_id]
+        for b_id, building in evt_building.items():
+            bi = self._replay_data.building_info.get(b_id)
+            if bi is None or bi.is_hidden or not building.is_visible:
+                continue
+
+            species = self._buildings.get(bi.params_id, "Complex")
 
             if species == "Military":
-                if building.is_alive:
-                    color = COLORS_NORMAL[bi.relation]
-                else:
-                    color = "#000000"
-                icon_size = self._renderer.px(5)
-                icon = Image.new("RGBA", (icon_size, icon_size))
-                icon_draw = ImageDraw.Draw(icon)
-                icon_draw.ellipse([(0, 0), icon.size], color)
+                icon = self._make_dot_icon(building.is_alive, bi.relation)
             else:
                 icon = self._get_icon(
                     building.is_alive,
@@ -58,6 +53,8 @@ class LayerBuildingBase(LayerBase):
                     bi.relation,
                     species,
                 )
+                if icon is None:
+                    icon = self._make_dot_icon(building.is_alive, bi.relation)
 
             pos = self._renderer.get_scaled((building.x, building.y))
             image.alpha_composite(
@@ -68,15 +65,33 @@ class LayerBuildingBase(LayerBase):
                 ),
             )
 
-    def _get_icon(self, is_alive, is_suppressed, relation, species):
+    def _make_dot_icon(self, is_alive: bool, relation: int) -> Image.Image:
+        color = (
+            COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
+            if is_alive
+            else "#000000"
+        )
+        icon_size = max(2, self._renderer.px(5))
+        icon = Image.new("RGBA", (icon_size, icon_size))
+        icon_draw = ImageDraw.Draw(icon)
+        icon_draw.ellipse([(0, 0), (icon_size - 1, icon_size - 1)], fill=color)
+        return icon
+
+    def _get_icon(
+        self, is_alive: bool, is_suppressed: bool, relation: int, species: str
+    ) -> Optional[Image.Image]:
         relation_dict = {-1: "neutral", 0: "ally", 1: "enemy"}
+        rel = relation_dict.get(relation, "neutral")
 
-        filename_parts = [relation_dict[relation], species]
-
+        candidates: list[str] = []
         if is_alive:
             if is_suppressed:
-                filename_parts.append("suppressed")
+                candidates.append(f"{rel}_{species}_suppressed.png")
+            candidates.append(f"{rel}_{species}.png")
+            if is_suppressed:
+                candidates.append(f"{rel}_Complex_suppressed.png")
+            candidates.append(f"{rel}_Complex.png")
         else:
-            filename_parts = ["dead", species]
-        filename = f"{'_'.join(filename_parts)}.png"
-        return self._renderer.resman.load_image(filename, "building_icons")
+            candidates.append(f"dead_{species}.png")
+            candidates.append("dead_Complex.png")
+        return self.load_image_fallback(candidates, path="building_icons")

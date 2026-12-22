@@ -76,56 +76,65 @@ class LayerChatBase(LayerBase):
         if cached := self._line_cache.get(cache_key):
             return cached
 
-        player = self._players[message.player_id]
-        if self._renderer.anon and player.clan_tag:
-            clan_tag = "#" * len(player.clan_tag)
-        elif player.clan_tag:
-            clan_tag = player.clan_tag
-        else:
+        player = self._players.get(message.player_id)
+        usernames = getattr(self._renderer, "usernames", {})
+        if player is None:
             clan_tag = ""
-
-        if self._renderer.anon:
-            name = self._renderer.usernames[player.id]
+            name = "System"
+            clan_color = 0
+            n_color = "white"
         else:
-            name = player.name
+            if self._renderer.anon and player.clan_tag:
+                clan_tag = "#" * len(player.clan_tag)
+            elif player.clan_tag:
+                clan_tag = player.clan_tag
+            else:
+                clan_tag = ""
 
+            if self._renderer.anon:
+                name = usernames.get(player.id, player.name)
+            else:
+                name = player.name
+            clan_color = player.clan_color or 0
+            n_color = (
+                COLORS_NORMAL[0]
+                if player.relation in (-1, 0)
+                else COLORS_NORMAL[1]
+            )
+
+        msg_text = str(message.message or "")
         self._font = self._renderer.resman.load_font_with_text(
-            f"{clan_tag}{name}{message.message}", size=12
+            f"{clan_tag}{name}{msg_text}", size=12
         )
-        line_h = self._renderer.px(18)
-        max_w = self._renderer.px(518)
+        line_h = max(1, self._renderer.px(18))
+        max_w = max(1, self._renderer.px(518))
         base = Image.new("RGBA", (max_w, line_h))
         draw = ImageDraw.Draw(base)
 
-        sample_text = f"[00:00] [{clan_tag}]{name}: {message.message}"
+        sample_text = f"[00:00] [{clan_tag}]{name}: {msg_text}"
         sb = self._font.getbbox(sample_text)
         draw_y = (line_h - (sb[3] - sb[1])) // 2 - sb[1]
 
         x_pos = 0
         if timestamp_sec is not None:
-            ts_str = f"[{timestamp_sec // 60:02d}:{timestamp_sec % 60:02d}] "
+            ts_clamped = max(0, int(timestamp_sec))
+            ts_str = f"[{ts_clamped // 60:02d}:{ts_clamped % 60:02d}] "
             ts_b = self._font.getbbox(ts_str)
             ts_w = ts_b[2] - ts_b[0]
             draw.text((x_pos, draw_y), ts_str, "#9fb2c8", self._font)
             x_pos += ts_w
 
-        if player.clan_tag:
+        if clan_tag:
             clan_str = f"[{clan_tag}]"
             c_b = self._font.getbbox(clan_str)
             c_w = c_b[2] - c_b[0]
             draw.text(
                 (x_pos, draw_y),
                 clan_str,
-                self.unpack_color(player.clan_color),
+                self.unpack_color(clan_color),
                 self._font,
             )
             x_pos += c_w
-
-        n_color = (
-            COLORS_NORMAL[0]
-            if player.relation in [-1, 0]
-            else COLORS_NORMAL[1]
-        )
 
         name_str = f"{name}: "
         n_b = self._font.getbbox(name_str)
@@ -140,25 +149,24 @@ class LayerChatBase(LayerBase):
         else:
             m_color = n_color
 
-        text = message.message
-        mb = self._font.getbbox(text)
-        m_w = mb[2] - mb[0]
+        text = msg_text
         avail_w = max(0, max_w - x_pos)
-
-        if m_w > avail_w and text:
-            low, high, best = 0, len(text), 0
-            while low <= high:
-                mid = (low + high) // 2
-                cand = f"{text[:mid]}..."
-                cb = self._font.getbbox(cand)
-                if (cb[2] - cb[0]) <= avail_w:
-                    best = mid
-                    low = mid + 1
-                else:
-                    high = mid - 1
-            text = f"{text[:best]}..."
-
-        draw.text((x_pos, draw_y), text, m_color, self._font)
+        if text and avail_w > 0:
+            mb = self._font.getbbox(text)
+            m_w = mb[2] - mb[0]
+            if m_w > avail_w:
+                low, high, best = 0, len(text), 0
+                while low <= high:
+                    mid = (low + high) // 2
+                    cand = f"{text[:mid]}..."
+                    cb = self._font.getbbox(cand)
+                    if (cb[2] - cb[0]) <= avail_w:
+                        best = mid
+                        low = mid + 1
+                    else:
+                        high = mid - 1
+                text = f"{text[:best]}..."
+            draw.text((x_pos, draw_y), text, m_color, self._font)
         self._line_cache[cache_key] = base
         return base
 

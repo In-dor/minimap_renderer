@@ -83,7 +83,9 @@ class LayerShipBase(LayerBase):
         self._holder_cache: OrderedDict[
             tuple, tuple[Optional[Image.Image], int, int]
         ] = OrderedDict()
-        self._owner = self._replay_data.player_info[self._replay_data.owner_id]
+        self._owner = self._replay_data.player_info.get(
+            self._replay_data.owner_id
+        )
         self._owner_view_range = self._get_max_dist()
         self._deads: list[int] = []
         self._image_dead = Image.new(
@@ -123,33 +125,35 @@ class LayerShipBase(LayerBase):
         return self._mapping_get(clan, aid)
 
     def _get_max_dist(self):
-        ship = self._ships[self._owner.ship_params_id]
-        if ship["species"] in ["AirCarrier", "Submarine"]:
+        if self._owner is None:
+            return -1
+        ship = self._ships.get(self._owner.ship_params_id)
+        if not ship or ship.get("species") in ("AirCarrier", "Submarine"):
             return -1
 
-        artillery_comp = self._owner.ship_components["artillery"]
-        fire_control_comp = self._owner.ship_components["fireControl"]
-        ship_comp = ship["components"]
-        try:
-            max_dist = ship_comp[artillery_comp]["maxDist"]
-        except KeyError:
-            max_dist = 999999
-
-        try:
-            max_dist_coef = ship_comp[fire_control_comp]["maxDistCoef"]
-        except KeyError:
-            max_dist_coef = 1
+        ship_components = self._owner.ship_components or {}
+        artillery_comp = ship_components.get("artillery", "")
+        fire_control_comp = ship_components.get("fireControl", "")
+        ship_comp = ship.get("components", {})
+        max_dist = ship_comp.get(artillery_comp, {}).get("maxDist", 999999)
+        max_dist_coef = ship_comp.get(fire_control_comp, {}).get(
+            "maxDistCoef", 1
+        )
 
         max_dist = max_dist * max_dist_coef
         modernizations = self._renderer.resman.load_json("modernizations.json")
+        mb_mods = modernizations.get("mb_range_modifiers", ())
+        all_mods = modernizations.get("modernizations", {})
 
-        if mods := set(self._owner.modernization).intersection(
-            modernizations["mb_range_modifiers"]
-        ):
+        if mods := set(self._owner.modernization).intersection(mb_mods):
             for mod_id in mods:
-                max_dist *= modernizations["modernizations"][mod_id]["modifiers"][
-                    "GMMaxDist"
-                ]
+                mod_coef = (
+                    all_mods.get(mod_id, {})
+                    .get("modifiers", {})
+                    .get("GMMaxDist")
+                )
+                if mod_coef:
+                    max_dist *= mod_coef
         return max_dist
 
     def draw(self, game_time: int, image: Image.Image):
@@ -161,7 +165,12 @@ class LayerShipBase(LayerBase):
         """
         player_info = self._replay_data.player_info
         events = self._replay_data.events
-        owner_vehicle = events[game_time].evt_vehicle[self._owner.ship_id]
+        evt_vehicles = events[game_time].evt_vehicle
+        owner_vehicle = (
+            evt_vehicles.get(self._owner.ship_id)
+            if self._owner is not None
+            else None
+        )
 
         if self._dead_bbox is not None:
             image.alpha_composite(
@@ -170,49 +179,72 @@ class LayerShipBase(LayerBase):
                 source=self._dead_bbox,
             )
 
+        base_owner_view_range = self._owner_view_range
+        if owner_vehicle is not None and self._owner is not None:
+            if acs := self._renderer.conman.active_consumables.get(
+                owner_vehicle.vehicle_id, None
+            ):
+                if 1 in acs:
+                    owner_abilities = self._abilities.get(
+                        self._owner.ship_params_id, {}
+                    )
+                    index = self._mapping_get(
+                        owner_abilities.get("id_to_index", {}), 1
+                    )
+                    subtype = self._mapping_get(
+                        owner_abilities.get("id_to_subtype", {}), 1
+                    )
+                    if index is not None and subtype is not None:
+                        coeff = owner_abilities.get(
+                            f"{index}.{subtype}", {}
+                        ).get("artilleryDistCoeff")
+                        if coeff:
+                            base_owner_view_range *= coeff
+
+        owner_ship = (
+            self._ships.get(self._owner.ship_params_id, {})
+            if self._owner is not None
+            else {}
+        )
+        owner_min_view = MIN_VIEW_DISTANCES.get(
+            owner_ship.get("level", 10), 35000
+        )
+
         placed_rects: list[tuple[int, int, int, int]] = []
         overlap_step = max(6, self._renderer.px(12))
 
-        for vehicle in sorted(
-            events[game_time].evt_vehicle.values(),
-        ):
+        for vehicle in sorted(evt_vehicles.values()):
             if self._renderer.dual_mode and vehicle.relation == 1:
                 continue
 
             if vehicle.vehicle_id in self._deads:
                 continue
 
-            holder = self._holders[vehicle.player_id]
-            player = self._replay_data.player_info[vehicle.player_id]
-            ship = self._ships[player.ship_params_id]
-
-            owner_view_range = self._owner_view_range
-
-            if acs := self._renderer.conman.active_consumables.get(
-                owner_vehicle.vehicle_id, None
-            ):
-                if 1 in acs:
-                    owner_abilities = self._abilities[self._owner.ship_params_id]
-                    index = owner_abilities["id_to_index"][1]
-                    subtype = owner_abilities["id_to_subtype"][1]
-                    owner_view_range *= owner_abilities[f"{index}.{subtype}"][
-                        "artilleryDistCoeff"
-                    ]
+            player = player_info.get(vehicle.player_id)
+            if player is None:
+                continue
+            ship = self._ships.get(player.ship_params_id)
+            if ship is None:
+                continue
 
             is_in_view_range = False
 
-            if vehicle.is_visible and vehicle != owner_vehicle:
+            if (
+                vehicle.is_visible
+                and owner_vehicle is not None
+                and vehicle != owner_vehicle
+            ):
                 distance_bw = hypot(
                     vehicle.x - owner_vehicle.x, vehicle.y - owner_vehicle.y
                 )
-                owner_ship = self._ships[self._owner.ship_params_id]
-                owner_view_range *= 1.25
                 owner_view_range = max(
-                    owner_view_range, MIN_VIEW_DISTANCES[owner_ship["level"]]
+                    base_owner_view_range * 1.25, owner_min_view
                 )
                 distance_m = distance_bw * 30
                 is_in_view_range = owner_view_range >= distance_m
-            elif vehicle.is_visible and vehicle == owner_vehicle:
+            elif vehicle.is_visible and (
+                owner_vehicle is None or vehicle == owner_vehicle
+            ):
                 is_in_view_range = True
 
             if self._color:
@@ -223,21 +255,21 @@ class LayerShipBase(LayerBase):
                 color = (
                     COLORS_NORMAL[0]
                     if vehicle.relation == -1
-                    else COLORS_NORMAL[vehicle.relation]
+                    else COLORS_NORMAL.get(vehicle.relation, COLORS_NORMAL[1])
                 )
-
-            player = player_info[vehicle.player_id]
 
             icon_name = self._ship_icon_name(
                 vehicle.is_alive,
                 vehicle.is_visible,
-                ship["species"],
+                ship.get("species", "Cruiser"),
                 relation,
                 is_in_view_range,
                 vehicle.visibility_flag,
             )
             angle = round(-vehicle.yaw * 2) / 2
             icon = self._get_rotated_ship_icon(icon_name, angle)
+            if icon is None:
+                continue
             x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
 
             if vehicle.is_alive and not self._renderer.dual_mode:
@@ -416,7 +448,10 @@ class LayerShipBase(LayerBase):
             self._holder_cache.move_to_end(cache_key)
             return cached
 
-        holder = self._holders[vehicle.player_id].copy()
+        base_holder = self._holders.get(vehicle.player_id)
+        if base_holder is None:
+            return (None, 0, 0)
+        holder = base_holder.copy()
 
         if vis_key:
             vx = max(0, round(holder.width / 2 - self._renderer.px(35)))
@@ -438,11 +473,16 @@ class LayerShipBase(LayerBase):
 
         orig_w, orig_h = holder.size
         icon_size = max(1, self._renderer.px(20))
-        if ac_key and c_y_pos + icon_size > holder.height:
-            expanded = Image.new(
-                "RGBA", (holder.width, c_y_pos + icon_size + max(2, self._renderer.px(2)))
-            )
-            expanded.paste(holder, (0, 0))
+        need_w = max(holder.width, len(ac_key) * icon_size) if ac_key else holder.width
+        need_h = (
+            max(holder.height, c_y_pos + icon_size + max(2, self._renderer.px(2)))
+            if ac_key
+            else holder.height
+        )
+        pad_x = (need_w - holder.width) // 2
+        if need_w > holder.width or need_h > holder.height:
+            expanded = Image.new("RGBA", (need_w, need_h))
+            expanded.paste(holder, (pad_x, 0))
             holder = expanded
 
         self._ship_consumable(
@@ -459,7 +499,7 @@ class LayerShipBase(LayerBase):
             center_x = round(holder.width / 2)
             center_y = round(holder.height / 2)
         else:
-            center_x = round(orig_w / 2)
+            center_x = round(orig_w / 2) + pad_x
             center_y = round(orig_h / 2)
 
         bbox = holder.getbbox()
@@ -567,7 +607,7 @@ class LayerShipBase(LayerBase):
         is_in_view_range: bool,
         visibility_flag: int,
     ) -> str:
-        relation_str = RELATION_NORMAL_STR[relation]
+        relation_str = RELATION_NORMAL_STR.get(relation, "enemy")
         filename_parts: list[str] = []
         state = (is_alive, is_visible, is_in_view_range)
 
@@ -599,8 +639,13 @@ class LayerShipBase(LayerBase):
     @lru_cache(maxsize=4096)
     def _get_rotated_ship_icon(
         self, icon_name: str, angle: float
-    ) -> Image.Image:
-        icon = self._renderer.resman.load_image(icon_name, "ship_icons")
+    ) -> Optional[Image.Image]:
+        icon = self.load_image_fallback(
+            [icon_name, "Cruiser_enemy.png", "Cruiser_ally.png"],
+            path="ship_icons",
+        )
+        if icon is None:
+            return None
         return icon.rotate(angle, Image.Resampling.BICUBIC, expand=True)
 
     def _ship_icon(
@@ -611,7 +656,7 @@ class LayerShipBase(LayerBase):
         relation: int,
         is_in_view_range: bool,
         visibility_flag: int,
-    ) -> Image.Image:
+    ) -> Optional[Image.Image]:
         """Returns an image associated with ship's state.
 
         Args:
@@ -633,4 +678,7 @@ class LayerShipBase(LayerBase):
             is_in_view_range,
             visibility_flag,
         )
-        return self._renderer.resman.load_image(filename, "ship_icons")
+        return self.load_image_fallback(
+            [filename, "Cruiser_enemy.png", "Cruiser_ally.png"],
+            path="ship_icons",
+        )

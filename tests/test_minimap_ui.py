@@ -9,22 +9,32 @@ from renderer.conman import ConsumableManager
 from renderer.data import (
     AcousticTorpedo,
     BattleResult,
+    Building,
+    BuildingInfo,
     ControlPoint,
     Events,
     Frag,
     Message,
+    Plane,
     PlayerInfo,
     ReplayData,
     Score,
     Shot,
+    Skills,
     Smoke,
     Torpedo,
     Vehicle,
+    Ward,
 )
+from renderer.exceptions import MapManifestLoadError
+from renderer.layers.building import LayerBuildingBase
 from renderer.layers.capture import LayerCaptureBase
 from renderer.layers.chat import LayerChatBase
+from renderer.layers.counter import LayerCounterBase
 from renderer.layers.frag import LayerFragBase
+from renderer.layers.health import FIRE_PREVENTION_ID, LayerHealthBase
 from renderer.layers.markers import LayerMarkersBase
+from renderer.layers.plane import LayerPlaneBase
 from renderer.layers.ribbon import LayerRibbonBase
 from renderer.layers.score import LayerScoreBase
 from renderer.layers.ship import LayerShipBase
@@ -32,8 +42,10 @@ from renderer.layers.shot import SHELL_COLORS, LayerShotBase
 from renderer.layers.smoke import LayerSmokeBase
 from renderer.layers.timer import LayerTimerBase
 from renderer.layers.torpedo import LayerTorpedoBase
-from renderer.render import RenderDual, Renderer, _encoder_params
+from renderer.layers.ward import TIER_RADIUS, LayerWardBase
+from renderer.render import AsyncFrameWriter, RenderDual, Renderer, _encoder_params
 from renderer.resman import ResourceManager
+from renderer.shipbuilder import ShipBuilder
 from renderer.utils import draw_grid, draw_health_bar, generate_holder, replace_color
 
 
@@ -307,7 +319,9 @@ def test_ship_consumable_cache_isolated_by_params_id_and_holder_lru_cap():
     abilities = resman.load_json("abilities.json")
     pair = None
     by_aid_idx = {}
-    from importlib.resources import is_resource
+    from importlib.resources import files
+
+    consumables_dir = files("renderer.resources.consumables")
 
     for spid, ab in abilities.items():
         if not isinstance(spid, int) or spid not in ships:
@@ -315,7 +329,7 @@ def test_ship_consumable_cache_isolated_by_params_id_and_holder_lru_cap():
         id_to_idx = ab.get("id_to_index", {})
         for aid in (0, 1, 2, 10, 12):
             idx = id_to_idx.get(aid, id_to_idx.get(str(aid)))
-            if not idx or not is_resource("renderer.resources.consumables", f"consumable_{idx}.png"):
+            if not idx or not consumables_dir.joinpath(f"consumable_{idx}.png").is_file():
                 continue
             prev = by_aid_idx.get(aid)
             if prev and prev[1] != idx:
@@ -590,7 +604,7 @@ def test_dual_mode_header_renders_team_tags():
     spid = next(k for k in ships if isinstance(k, int))
     p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
     p2 = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=1)
-    rd = ReplayData(
+    rd_green = ReplayData(
         game_arena_id=1,
         game_version="15_9_0",
         game_map="16_OC_bees_to_honey",
@@ -604,13 +618,33 @@ def test_dual_mode_header_renders_team_tags():
         building_info={},
         events={0: _make_events()},
     )
-    dual = RenderDual(rd, rd, green_tag="CLAN_A", red_tag="CLAN_B")
-    dual.logs = True
+    p1_as_enemy = p1._replace(relation=1)
+    p2_as_owner = p2._replace(relation=-1)
+    rd_red = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=2,
+        owner_vehicle_id=1002,
+        owner_id=2,
+        player_info={1: p1_as_enemy, 2: p2_as_owner},
+        building_info={},
+        events={0: _make_events()},
+    )
+    dual = RenderDual(
+        rd_green, rd_red, green_tag="CLAN_A", red_tag="CLAN_B", logs=True
+    )
     dual._configure_resolution((1920, 1200))
     dual._load_map()
     before = np.array(dual.minimap_bg).copy()
     dual._draw_header(dual.minimap_bg)
-    assert np.any(np.array(dual.minimap_bg) != before)
+    after = np.array(dual.minimap_bg)
+    assert np.any(after != before)
+    # Header alpha_composite must preserve full canvas opacity (no alpha overwrite)
+    assert np.all(after[:, :, 3] == 255)
 
 
 @patch("renderer.render.get_ffmpeg_exe", return_value="ffmpeg")
@@ -669,3 +703,565 @@ def test_ship_edge_labels_remain_upright_and_flip_above_bottom_border():
     # Pixels above the bottom-border ship must contain the flipped upright label/HP bar
     upper_strip = np.array(canvas)[max(0, by - 65) : max(1, by - 14), :, 3]
     assert np.count_nonzero(upper_strip) > 0
+
+
+def test_manifest_allows_e14_modern_era_and_rejects_out_of_range():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="e14_ModernEra",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={0: _make_events()},
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map_manifest()
+    assert renderer.minimap_space_size == 3000
+
+    bad_rd = rd._replace(game_map="nonexistent_map_xyz")
+    bad_renderer = Renderer(bad_rd, logs=True)
+    bad_renderer._configure_resolution((1920, 1200))
+    with pytest.raises(MapManifestLoadError):
+        bad_renderer._load_map_manifest()
+
+    with patch.object(
+        bad_renderer.resman,
+        "load_json",
+        return_value={"nonexistent_map_xyz": [760, 9001, 0.1]},
+    ):
+        with pytest.raises(MapManifestLoadError):
+            bad_renderer._load_map_manifest()
+
+
+def test_ward_prefers_ward_radius_handles_unknown_vehicle_and_clamps_size():
+    assert {4, 5, 9}.issubset(TIER_RADIUS.keys())
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_ward={
+                    # Ops airbase (unknown vehicle_id) with valid BW radius
+                    1: Ward(plane_id=1, vehicle_id=999999, position=(0, 0), radius=90, relation=0),
+                    # Unknown vehicle_id with missing radius=0 -> fallback 60.0 BW
+                    2: Ward(plane_id=2, vehicle_id=888888, position=(120, 0), radius=0, relation=1),
+                    # Tiny positive radius -> must clamp w >= 2 (no size=(0,0) crash)
+                    3: Ward(plane_id=3, vehicle_id=999999, position=(-120, 0), radius=0.001, relation=0),
+                }
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+    canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    LayerWardBase(renderer).draw(0, canvas)
+    assert canvas.getbbox() is not None
+
+
+def test_plane_fallback_warns_once_and_returning_plane_scales_alpha(caplog):
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_plane={
+                    1: Plane(
+                        plane_id=1,
+                        owner_id=1001,
+                        params_id=999999999,  # missing params_id -> Auxiliary fallback
+                        index=0,
+                        purpose=1,  # returning plane
+                        departures=1,
+                        relation=0,
+                        position=(0, 0),
+                    ),
+                }
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+    plane_layer = LayerPlaneBase(renderer)
+    plane_layer._planes[123456789] = ["Dive", "seaMine"]  # Dive_seaMine.png missing
+
+    with caplog.at_level("WARNING", logger="renderer"):
+        icon_a = plane_layer._get_plane_icon(1001, 123456789, 1, 0)
+        # Second call with different owner_id bypasses lru_cache but must NOT warn again
+        icon_b = plane_layer._get_plane_icon(1002, 123456789, 1, 0)
+
+    assert icon_a is not None and icon_b is not None
+    arr = np.array(icon_a)
+    # Proportional alpha scaling: max alpha must be <= 64 (eliminates bright AA fringe)
+    assert int(arr[:, :, 3].max()) <= 64
+    assert int(arr[:, :, 3].max()) > 0
+    warn_msgs = [r.message for r in caplog.records if "Dive_seaMine.png" in r.message]
+    assert len(warn_msgs) == 1
+
+    canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    plane_layer.draw(0, canvas)
+    assert canvas.getbbox() is not None
+
+
+def test_building_visibility_filters_and_missing_icon_fallback():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={
+            10: BuildingInfo(10, True, True, False, "HiddenFort", 999999, 1, 10, 1, 0),
+            11: BuildingInfo(11, True, False, False, "InvisibleFort", 999999, 1, 11, 1, 0),
+            12: BuildingInfo(12, True, False, False, "UnknownSpecies", 999999, 1, 12, 1, 0),
+            13: BuildingInfo(13, True, False, False, "MilitaryDot", 777777, 0, 13, 0, 0),
+        },
+        events={
+            0: _make_events(
+                evt_building={
+                    10: Building(True, False, True, -200, 0, 0),   # bi.is_hidden -> skip
+                    11: Building(True, False, False, 200, 0, 0),   # not visible -> skip
+                    12: Building(True, False, True, 0, 0, 0),      # fallback to enemy_Complex.png
+                    13: Building(True, False, True, 100, 100, 0),  # Military dot
+                    99: Building(True, False, True, 50, 50, 0),    # missing building_info -> skip
+                }
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+    layer = LayerBuildingBase(renderer)
+    layer._buildings[999999] = "UnknownFortSpecies"
+    layer._buildings[777777] = "Military"
+    canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    layer.draw(0, canvas)
+
+    hx, hy = renderer.get_scaled((-200, 0))
+    ix, iy = renderer.get_scaled((200, 0))
+    vx, vy = renderer.get_scaled((0, 0))
+    assert canvas.getpixel((hx, hy))[3] == 0
+    assert canvas.getpixel((ix, iy))[3] == 0
+    assert np.count_nonzero(np.array(canvas)[vy - 12 : vy + 13, vx - 12 : vx + 13, 3]) > 0
+
+
+def test_ribbon_versioned_ids_fallbacks_and_max_y_cap():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    # 20 distinct ribbons (5 rows) + unknown achievement -> must cap above Card 3 (y=518)
+    many_ribbons = {
+        0: 10, 1: 2, 2: 3, 3: 4, 4: 5, 5: 1, 6: 2, 7: 1, 8: 2, 9: 1,
+        10: 1, 11: 1, 12: 1, 13: 5, 18: 1, 19: 3, 27: 1, 31: 2, 46: 1,
+        47: 1, 48: 1, 50: 1, 51: 1, 52: 1, 54: 1, 55: 2, 999: 1,
+    }
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_ribbon={1001: many_ribbons},
+                evt_achievement={1: {9999999: 2}},
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    layer = LayerRibbonBase(renderer)
+    out = Image.new("RGBA", renderer.output_size)
+    layer.draw(0, out)
+    bbox = out.getbbox()
+    assert bbox is not None
+    assert bbox[3] <= renderer.px(504)
+
+
+def test_frag_building_anon_tk_weapon_hash_and_dirty_cache():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p_owner = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1, name="OwnerReal")
+    p_ally = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=0, name="AllyReal")
+    p_enemy = _make_player(pid=3, ship_id=1003, ship_params_id=spid, relation=1, name="EnemyReal")
+    b_enemy = BuildingInfo(5001, True, False, False, "EnemyFort", 1, 1, 5001, 1, 0)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p_owner, 2: p_ally, 3: p_enemy},
+        building_info={5001: b_enemy},
+        events={
+            0: _make_events(
+                evt_frag=[
+                    # Building kill under anon=True must not crash on usernames lookup
+                    Frag(killed_id=5001, fragger_id=1001, death_type=17),
+                    # Team kill: ally kills ally (both should be green!)
+                    Frag(killed_id=1002, fragger_id=1001, death_type=3),
+                ]
+            ),
+            1: _make_events(evt_frag=[]),
+            2: _make_events(
+                evt_frag=[
+                    # Same killer & target as frag #2, different weapon (death_type=6 burn vs 3 torp)
+                    Frag(killed_id=1002, fragger_id=1001, death_type=6),
+                ]
+            ),
+        },
+    )
+    renderer = Renderer(rd, logs=True, anon=True, enable_chat=True)
+    renderer._configure_resolution((1920, 1200))
+    layer = LayerFragBase(renderer)
+
+    out0 = Image.new("RGBA", renderer.output_size)
+    layer.draw(0, out0)
+    assert layer._last_frag_count == 2
+    first_panel = layer._panel_cache
+    assert first_panel is not None
+
+    # Unchanged frame reuses dirty panel cache directly
+    out1 = Image.new("RGBA", renderer.output_size)
+    layer.draw(1, out1)
+    assert layer._panel_cache is first_panel
+    assert np.array_equal(np.array(out0), np.array(out1))
+
+    # Different death_type produces a distinct cached line entry (no weapon icon collision)
+    keys_before = set(layer._generated_lines.keys())
+    out2 = Image.new("RGBA", renderer.output_size)
+    layer.draw(2, out2)
+    assert layer._last_frag_count == 3
+    assert set(layer._generated_lines.keys()) != keys_before
+    # Unified anon: real recorder name must NOT appear in cached hash keys
+    assert all("OwnerReal" not in str(k) for k in layer._generated_lines.keys())
+
+
+def test_shot_tolerates_unknown_and_torpedo_list_params_in_sort():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    proj = resman.load_json("projectiles.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    torp_pid = next(
+        pid for pid, val in proj.items() if isinstance(pid, int) and isinstance(val, list)
+    )
+    shell_pid = next(
+        pid for pid, val in proj.items() if isinstance(pid, int) and val in SHELL_COLORS
+    )
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_shot=[
+                    Shot(1001, 999999999, (-50, -50), (50, 50), 1, 2),
+                    Shot(1001, torp_pid, (-60, 0), (60, 0), 2, 2),
+                    Shot(1001, shell_pid, (0, -60), (0, 60), 3, 2),
+                ]
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+    canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    LayerShotBase(renderer).draw(0, canvas)
+    assert canvas.getbbox() is not None
+
+
+def test_health_handles_missing_worktime_aid_8_9_and_none_burn_node():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(
+        k
+        for k, v in ships.items()
+        if isinstance(k, int) and v.get("species") == "Battleship"
+    )
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)._replace(
+        hull=999999,  # missing hull -> fallback (4, 2)
+        skills=Skills(Battleship=[FIRE_PREVENTION_ID]),  # 3 fire nodes -> index 2 is None
+    )
+    v = _make_vehicle(1, 1001, health=10000, regeneration_health=3000.0)._replace(
+        burn_flags=0b111111,  # all 4 burn bits + 2 flood bits set -> bit 2 hits None!
+        consumables_state={9: (0, 2, 0.0)},  # legacy aid=9
+    )
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={0: _make_events(evt_vehicle={1001: v})},
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    layer = LayerHealthBase(renderer)
+    # Inject a RegenCrew ability on aid=9 missing workTime
+    layer._abilities[spid] = {
+        "id_to_index": {9: "PCY059_RegenCrewPremium_TimeBased"},
+        "id_to_subtype": {9: "Default"},
+        "PCY059_RegenCrewPremium_TimeBased.Default": {"regenerationHPSpeed": 0.005},
+    }
+    bg = Image.new("RGBA", renderer.output_size)
+    layer.draw(0, bg)
+    assert bg.getbbox() is not None
+    assert layer._bg_alive.size == renderer.xy((235, 62))
+
+
+def test_counter_no_init_mutation_and_timer_score_torpedo_defenses():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(time_left=-10, evt_score={}, evt_damage_maps={}),
+            1: _make_events(time_left=120),
+            2: _make_events(time_left=121),
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+
+    bg_before = np.array(renderer.minimap_bg).copy()
+    counter = LayerCounterBase(renderer)
+    assert np.array_equal(np.array(renderer.minimap_bg), bg_before)
+    assert counter._labels_img is not None
+    assert counter._labels_img.width > renderer.px(125)
+    out = Image.new("RGBA", renderer.output_size)
+    counter.draw(0, out)
+    assert out.getbbox() is not None
+
+    # Timer: negative clamps to 00:00 yellow, <=120 yellow, 121 white
+    timer = LayerTimerBase(renderer)
+    yellow_rgb = np.array(ImageColor.getrgb("#faaf0a"))
+    white_rgb = np.array(ImageColor.getrgb("#ffffff"))
+    for t_key, expected_rgb in ((0, yellow_rgb), (1, yellow_rgb), (2, white_rgb)):
+        t_img = Image.new("RGBA", renderer.output_size)
+        timer.draw(t_key, t_img)
+        arr = np.array(t_img)
+        assert np.any(np.all(arr[:, :, :3] == expected_rgb, axis=-1))
+
+    # Score: empty evt_score safe & ttw >= 6000 clamps to 99:59
+    score = LayerScoreBase(renderer)
+    s_img = Image.new("RGBA", renderer.output_size)
+    score.draw(0, s_img)
+    assert s_img.getbbox() is not None
+    assert LayerScoreBase._ttw_label(7200) == ("99", "59")
+    assert LayerScoreBase._ttw_label(-5) == ("--", "--")
+
+    # Torpedo overlay alpha_composite preserves opaque canvas alpha=255
+    opaque_map = Image.new("RGBA", renderer.minimap_fg.size, (10, 30, 50, 255))
+    rd.events[0].evt_torpedo[1] = Torpedo(1001, 1, (0, 0), 0.0, 1.0, 1)
+    LayerTorpedoBase(renderer).draw(0, opaque_map)
+    assert np.all(np.array(opaque_map)[:, :, 3] == 255)
+
+
+def test_write_ending_handles_missing_game_result_with_rgb_pool():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=None,  # type: ignore[arg-type]
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={0: _make_events()},
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1200))
+    renderer._load_map()
+
+    frames = []
+
+    class DummyWriter:
+        def send(self, frame):
+            if frame is not None:
+                frames.append(frame)
+
+        def close(self):
+            pass
+
+    aw = AsyncFrameWriter(DummyWriter(), queue_size=4)
+    aw.send(None)
+    renderer._write_ending(aw, renderer.minimap_fg.copy(), renderer.minimap_bg.copy(), 2)
+    aw.close()
+    assert len(frames) == 6
+    expected_len = renderer.output_size[0] * renderer.output_size[1] * 3
+    assert all(len(f) == expected_len for f in frames)
+
+
+def test_shipbuilder_crew_combat_signals_url_quote_and_warning(caplog):
+    import base64
+    import json
+    import urllib.parse
+    import zlib
+
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    exteriors = resman.load_json("exteriors.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    combat_sig = next(
+        k for k, v in exteriors.items() if isinstance(k, int) and str(v).startswith("PCEF")
+    )
+    camo_ext = next(
+        k for k, v in exteriors.items() if isinstance(k, int) and str(v).startswith("PCEC")
+    )
+    flag_ext = next(
+        k for k, v in exteriors.items() if isinstance(k, int) and str(v).startswith("PCEE")
+    )
+
+    builder = ShipBuilder(resman)
+    builder._crews = {424242: "PCW777"}
+
+    class PlayerWithCrew:
+        def __init__(self, base: PlayerInfo, crew_params_id: int):
+            self._base = base
+            self.crew_params_id = crew_params_id
+
+        def __getattr__(self, item):
+            return getattr(self._base, item)
+
+    base_player = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)._replace(
+        signals=(combat_sig, camo_ext, flag_ext, 999999999),
+        modernization=(999999999,),
+    )
+    idx, build_str = builder.get_build(PlayerWithCrew(base_player, 424242))
+    assert idx == ships[spid]["index"]
+    assert "=" not in build_str
+    assert "+" not in build_str
+    assert "/" not in build_str
+
+    raw = zlib.decompress(
+        base64.b64decode(urllib.parse.unquote(build_str)), -zlib.MAX_WBITS
+    )
+    decoded = json.loads(raw.decode("utf-8"))
+    assert decoded["Captain"] == "PCW777"
+    assert decoded["Signals"] == [exteriors[combat_sig]]
+
+    # Fallback captain when crew_params_id missing/unmatched
+    _, build_str_default = builder.get_build(base_player)
+    decoded_default = json.loads(
+        zlib.decompress(
+            base64.b64decode(urllib.parse.unquote(build_str_default)), -zlib.MAX_WBITS
+        ).decode("utf-8")
+    )
+    assert decoded_default["Captain"] == "PCW001"
+
+    # Renderer.get_player_build logs a warning on unknown ship instead of swallowing silently
+    bad_player = _make_player(pid=2, ship_id=1002, ship_params_id=999999999, relation=0)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: base_player, 2: bad_player},
+        building_info={},
+        events={0: _make_events()},
+    )
+    renderer = Renderer(rd, logs=True)
+    with caplog.at_level("WARNING", logger="renderer"):
+        builds = renderer.get_player_build()
+    assert len(builds) == 2
+    assert builds[1]["build_url"] == ""
+    assert any("Failed to generate ShipBuilder URL" in r.message for r in caplog.records)

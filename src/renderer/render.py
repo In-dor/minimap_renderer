@@ -1,21 +1,21 @@
 from json import JSONDecodeError
 from functools import lru_cache
-from math import ceil
+from math import ceil, floor
 import os
 from queue import Empty, Full, LifoQueue, Queue
 import re
 import subprocess
-from threading import Thread
+from threading import Event, Thread
 from typing import Any, Callable, Optional, Type, Union
 from importlib import import_module
-from renderer.base import LayerBase
+from renderer.base import LayerBase, load_image_fallback
 
 from renderer.const import COLORS_NORMAL, LAYERS, MAP_NAMES, TIER_ROMAN
 from renderer.data import ReplayData
 from renderer.utils import draw_grid, LOGGER
 from renderer.resman import ResourceManager
 from renderer.conman import ConsumableManager
-from renderer.exceptions import MapLoadError
+from renderer.exceptions import MapLoadError, MapManifestLoadError
 from renderer.shipbuilder import ShipBuilder
 from renderer.temporal import interpolate_events, native_timeline
 from PIL import Image, ImageDraw
@@ -222,6 +222,7 @@ class AsyncFrameWriter:
         self._error = None
         self._started = False
         self._closed = False
+        self._stopped_event = Event()
         self._thread = Thread(
             target=self._run, name="ffmpeg-writer", daemon=True
         )
@@ -240,7 +241,7 @@ class AsyncFrameWriter:
                     frame = item
                 if isinstance(frame, Image.Image):
                     raw = frame.tobytes("raw", "RGB")
-                    if is_pooled:
+                    if is_pooled and not self._stopped_event.is_set():
                         self._pool.put(frame)
                     frame = raw
                 self._writer.send(frame)
@@ -252,14 +253,25 @@ class AsyncFrameWriter:
             except BaseException as error:
                 if self._error is None:
                     self._error = error
+            finally:
+                self._stopped_event.set()
 
     def _raise_if_failed(self):
         if self._error is not None:
             raise self._error
 
+    def _drain_pool(self):
+        while True:
+            try:
+                self._pool.get_nowait()
+            except Empty:
+                break
+
     def _put(self, value):
         while True:
             self._raise_if_failed()
+            if self._stopped_event.is_set():
+                raise RuntimeError("video writer worker stopped unexpectedly")
             try:
                 self._queue.put(value, timeout=0.1)
                 return
@@ -281,12 +293,15 @@ class AsyncFrameWriter:
         self._put(frame)
 
     def get_buffer(
-        self, size: tuple[int, int], mode: str = "RGBA"
+        self, size: tuple[int, int], mode: str = "RGB"
     ) -> Image.Image:
-        try:
-            return self._pool.get_nowait()
-        except Empty:
-            return Image.new(mode, size)
+        while True:
+            try:
+                buf = self._pool.get_nowait()
+            except Empty:
+                return Image.new(mode, size)
+            if buf.size == size and buf.mode == mode:
+                return buf
 
     def send_pooled(self, image: Image.Image):
         if self._closed:
@@ -298,17 +313,44 @@ class AsyncFrameWriter:
         self._put((image, True))
 
     def send_image(self, image: Image.Image):
-        self.send(image.copy())
+        if self._closed:
+            raise RuntimeError("cannot write to a closed video writer")
+        if not self._started:
+            raise RuntimeError(
+                "video writer must be initialized with send(None)"
+            )
+        buf = self.get_buffer(image.size, mode="RGB")
+        buf.paste(image, (0, 0))
+        buf._interval_ver = None
+        self.send_pooled(buf)
 
     def close(self):
         if self._closed:
             return
         self._closed = True
         if not self._started:
-            self._started = True
-            self._thread.start()
-        self._put(_WRITER_STOP)
+            try:
+                self._writer.close()
+            except BaseException as error:
+                if self._error is None:
+                    self._error = error
+            finally:
+                self._stopped_event.set()
+                self._drain_pool()
+            self._raise_if_failed()
+            return
+
+        # Deliver the stop sentinel without raising early so the worker thread
+        # is ALWAYS joined and the underlying FFmpeg process fully terminates.
+        while not self._stopped_event.is_set() and self._thread.is_alive():
+            try:
+                self._queue.put(_WRITER_STOP, timeout=0.1)
+                break
+            except Full:
+                continue
+
         self._thread.join()
+        self._drain_pool()
         self._raise_if_failed()
 
 
@@ -511,13 +553,12 @@ class RendererBase:
                 self._draw_hud_cards(bg_overlay, bg_draw)
 
             self.minimap_bg = Image.alpha_composite(self.minimap_bg, bg_overlay)
-            self.minimap_bg.paste(
+            self.minimap_bg.alpha_composite(
                 map_legends,
                 (
                     0,
                     self.px(50),
                 ),
-                mask=map_legends,
             )
 
             map_water = Image.alpha_composite(
@@ -666,14 +707,16 @@ class RendererBase:
         if image.width < self.px(1360):
             return
 
-        draw = ImageDraw.Draw(image)
-        logo = self.resman.load_image("logo.png")
-        target_h = max(1, self.px(76))
-        target_w = max(1, round(logo.width * target_h / logo.height))
-        compact_logo = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
-        logo_x = self.px(820)
-        logo_y = self.px(10) + max(0, (self.px(112) - target_h) // 2)
-        image.alpha_composite(compact_logo, (logo_x, logo_y))
+        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        logo = load_image_fallback(self.resman, ["logo.png"])
+        if logo is not None:
+            target_h = max(1, self.px(76))
+            target_w = max(1, round(logo.width * target_h / logo.height))
+            compact_logo = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
+            logo_x = self.px(820)
+            logo_y = self.px(10) + max(0, (self.px(112) - target_h) // 2)
+            overlay.alpha_composite(compact_logo, (logo_x, logo_y))
 
         text_x = self.px(892)
         right_x = self.px(1336)
@@ -754,10 +797,12 @@ class RendererBase:
             draw.text((cx, gy), vs_text, fill="#8da8c4", font=font_row3)
             cx += vs_w
             draw.text((cx, gy), r_str, fill=COLORS_NORMAL[1], font=font_row3)
+            image.alpha_composite(overlay)
             return
 
         owner = self.replay_data.player_info.get(self.replay_data.owner_id)
         if not owner:
+            image.alpha_composite(overlay)
             return
 
         ships = self.resman.load_json("ships.json")
@@ -804,6 +849,7 @@ class RendererBase:
         cx += nb[2] - nb[0]
         if ship_suffix:
             draw.text((cx, draw_y), ship_suffix, fill="#ffd24c", font=font_row3)
+        image.alpha_composite(overlay)
 
     def _load_map_manifest(self):
         """Loads the map's metadata and checks its values.
@@ -820,18 +866,44 @@ class RendererBase:
         try:
             manifest = self.resman.load_json("manifest.json", "spaces")
             manifest = manifest[map_name]
-        except (KeyError, JSONDecodeError):
-            manifest = self.resman.load_json("manifest.json", "spaces", True)
-            manifest = manifest[map_name]
+        except (KeyError, JSONDecodeError, FileNotFoundError, ModuleNotFoundError):
+            try:
+                manifest = self.resman.load_json("manifest.json", "spaces", True)
+                manifest = manifest[map_name]
+            except (
+                KeyError,
+                JSONDecodeError,
+                FileNotFoundError,
+                ModuleNotFoundError,
+            ) as exc:
+                raise MapManifestLoadError(
+                    f"Map '{map_name}' not found in manifest.json"
+                ) from exc
 
-        minimap_size, self.minimap_space_size, minimap_scaling = manifest
-        assert isinstance(minimap_size, int)
-        assert isinstance(self.minimap_space_size, int)
-        assert isinstance(minimap_scaling, float)
-        assert 0 < self.minimap_space_size <= 1600
-        assert 760 == minimap_size
+        try:
+            minimap_size, self.minimap_space_size, minimap_scaling = manifest
+        except (TypeError, ValueError) as exc:
+            raise MapManifestLoadError(
+                f"Malformed manifest entry for map '{map_name}': {manifest!r}"
+            ) from exc
+
+        if not isinstance(minimap_size, int) or minimap_size != 760:
+            raise MapManifestLoadError(
+                f"Invalid minimap_size={minimap_size!r} for map '{map_name}'"
+            )
+        if not isinstance(self.minimap_space_size, int) or not (
+            0 < self.minimap_space_size <= 8000
+        ):
+            raise MapManifestLoadError(
+                f"Invalid minimap_space_size={self.minimap_space_size!r} "
+                f"for map '{map_name}' (expected 1..8000)"
+            )
+        if not isinstance(minimap_scaling, (int, float)) or minimap_scaling <= 0:
+            raise MapManifestLoadError(
+                f"Invalid minimap_scaling={minimap_scaling!r} for map '{map_name}'"
+            )
         self.minimap_size = self.px(minimap_size)
-        self.minimap_scaling = minimap_scaling * self.render_scale
+        self.minimap_scaling = float(minimap_scaling) * self.render_scale
 
     def get_scaled(
         self, xy: tuple[Number, Number], flip_y=True
@@ -889,12 +961,27 @@ class RenderDual(RendererBase):
         red_tag: Optional[str] = None,
         team_tracers: bool = False,
         use_tqdm: bool = True,
+        logs: bool = False,
     ):
         super().__init__(green_replay_data)
         self.conman = ConsumableManager([green_replay_data, red_replay_data])
         self.replay_r: ReplayData = red_replay_data
         assert self.replay_data.game_arena_id == self.replay_r.game_arena_id
         assert self.replay_data.game_version == self.replay_r.game_version
+
+        green_owner = self.replay_data.player_info.get(self.replay_data.owner_id)
+        red_owner = self.replay_r.player_info.get(self.replay_r.owner_id)
+        if (
+            green_owner is not None
+            and red_owner is not None
+            and green_owner.team_id == red_owner.team_id
+        ):
+            raise ValueError(
+                "RenderDual requires replays from opposing teams "
+                f"(both owners share team_id={green_owner.team_id})"
+            )
+
+        self.logs: bool = logs
         self.dual_mode: bool = True
         self.green_tag = green_tag
         self.red_tag = red_tag
@@ -966,60 +1053,70 @@ class RenderDual(RendererBase):
             path, fps, quality, speed, resolution, interpolation, encoder,
             video_codec,
         )
-        video_writer.send(None)
+        try:
+            video_writer.send(None)
 
-        shared_events = sorted(
-            set(self.replay_data.events).intersection(self.replay_r.events)
-        )
-        if self.use_tqdm:
-            prog = tqdm(shared_events)
-        else:
-            prog = shared_events
+            shared_events = sorted(
+                set(self.replay_data.events).intersection(self.replay_r.events)
+            )
+            if self.use_tqdm:
+                prog = tqdm(shared_events)
+            else:
+                prog = shared_events
 
-        total = len(prog)
-        last_per = 0.0
+            total = len(shared_events)
+            last_per = 0.0
 
-        for idx, i in enumerate(prog):
-            if progress_cb:
-                per = round((idx + 1) / total, 1)
-                if per > last_per:
-                    last_per = per
-                    progress_cb(per)
+            for idx, i in enumerate(prog):
+                if progress_cb and total > 0:
+                    per = round((idx + 1) / total, 1)
+                    if per > last_per:
+                        last_per = per
+                        progress_cb(per)
 
-            self.conman.update(i)
+                self.conman.update(i)
 
-            minimap_img = self.minimap_fg.copy()
-            minimap_bg = self.minimap_bg.copy()
-            draw = ImageDraw.Draw(minimap_img)
+                minimap_img = self.minimap_fg.copy()
+                minimap_bg = self.minimap_bg.copy()
 
-            g_capture.draw(i, minimap_img)
-            g_smoke.draw(i, minimap_img)
-            g_score.draw(i, minimap_bg)
-            g_timer.draw(i, minimap_bg)
+                g_capture.draw(i, minimap_img)
+                g_smoke.draw(i, minimap_img)
+                g_score.draw(i, minimap_bg)
+                g_timer.draw(i, minimap_bg)
 
-            g_ward.draw(i, minimap_img)
-            r_ward.draw(i, minimap_img)
+                g_ward.draw(i, minimap_img)
+                r_ward.draw(i, minimap_img)
 
-            g_markers.draw(i, minimap_img)
-            r_markers.draw(i, minimap_img)
+                g_markers.draw(i, minimap_img)
+                r_markers.draw(i, minimap_img)
 
-            g_torpedo.draw(i, draw)
-            r_torpedo.draw(i, draw)
+                g_torpedo.draw(i, minimap_img)
+                r_torpedo.draw(i, minimap_img)
 
-            g_shot.draw(i, minimap_img)
-            r_shot.draw(i, minimap_img)
+                g_shot.draw(i, minimap_img)
+                r_shot.draw(i, minimap_img)
 
-            g_ship.draw(i, minimap_img)
-            r_ship.draw(i, minimap_img)
+                g_ship.draw(i, minimap_img)
+                r_ship.draw(i, minimap_img)
 
-            g_plane.draw(i, minimap_img)
-            r_plane.draw(i, minimap_img)
+                g_plane.draw(i, minimap_img)
+                r_plane.draw(i, minimap_img)
 
-            self.conman.tick()
+                self.conman.tick()
 
-            minimap_bg.paste(minimap_img, self.map_origin)
-            self._write_frame(video_writer, minimap_bg)
-        video_writer.close()
+                if isinstance(video_writer, AsyncFrameWriter):
+                    frame_buf = video_writer.get_buffer(
+                        self.output_size, mode="RGB"
+                    )
+                    frame_buf.paste(minimap_bg, (0, 0))
+                    frame_buf.paste(minimap_img, self.map_origin)
+                    frame_buf._interval_ver = None
+                    video_writer.send_pooled(frame_buf)
+                else:
+                    minimap_bg.paste(minimap_img, self.map_origin)
+                    self._write_frame(video_writer, minimap_bg)
+        finally:
+            video_writer.close()
 
 
 class Renderer(RendererBase):
@@ -1072,12 +1169,20 @@ class Renderer(RendererBase):
             try:
                 index, build_str = self._builder.get_build(player)
                 build_url = f"{url}{index}&build={build_str}"
-            except Exception:
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed to generate ShipBuilder URL for player '%s' "
+                    "(ship_params_id=%s): %s",
+                    player.name,
+                    player.ship_params_id,
+                    exc,
+                )
                 build_url = ""
+            ship_info = ships.get(player.ship_params_id, {})
             builds.append(
                 {
                     "name": player.name,
-                    "ship": ships[player.ship_params_id]["name"],
+                    "ship": ship_info.get("name", ""),
                     "clan": player.clan_tag,
                     "relation": player.relation,
                     "build_url": build_url,
@@ -1130,104 +1235,106 @@ class Renderer(RendererBase):
             path, fps, quality, speed, resolution, interpolation, encoder,
             video_codec,
         )
-        video_writer.send(None)
+        try:
+            video_writer.send(None)
 
-        self._draw_header(self.minimap_bg)
-        event_keys = sorted(self.replay_data.events)
-        last_key = event_keys[-1]
-        last_per = 0.0
+            self._draw_header(self.minimap_bg)
+            event_keys = sorted(self.replay_data.events)
+            if not event_keys:
+                return
+            last_key = event_keys[-1]
+            last_per = 0.0
 
-        def update_progress(index: int, total: int):
-            nonlocal last_per
-            if progress_cb:
-                per = round((index + 1) / total, 1)
-                if per > last_per:
-                    last_per = per
-                    progress_cb(per)
+            def update_progress(index: int, total: int):
+                nonlocal last_per
+                if progress_cb and total > 0:
+                    per = round((index + 1) / total, 1)
+                    if per > last_per:
+                        last_per = per
+                        progress_cb(per)
 
-        def draw_frame(game_time):
-            minimap_img = Image.new("RGBA", self.minimap_fg.size)
-            minimap_img.paste(self.minimap_fg, (0, 0))
-            minimap_bg = Image.new("RGBA", self.output_size)
-            minimap_bg.paste(self.minimap_bg, (0, 0))
+            def draw_frame(game_time):
+                minimap_img = Image.new("RGBA", self.minimap_fg.size)
+                minimap_img.paste(self.minimap_fg, (0, 0))
+                minimap_bg = Image.new("RGBA", self.output_size)
+                minimap_bg.paste(self.minimap_bg, (0, 0))
 
-            if not self.is_operations:
-                layer_capture.draw(game_time, minimap_img)
-                layer_score.draw(game_time, minimap_bg)
+                if not self.is_operations:
+                    layer_capture.draw(game_time, minimap_img)
+                    layer_score.draw(game_time, minimap_bg)
 
-            layer_building.draw(game_time, minimap_img)
-            layer_ward.draw(game_time, minimap_img)
-            layer_markers.draw(game_time, minimap_img)
-            layer_shot.draw(game_time, minimap_img)
-            layer_torpedo.draw(game_time, minimap_img)
-            layer_ship.draw(game_time, minimap_img)
-            layer_smoke.draw(game_time, minimap_img)
-            layer_plane.draw(game_time, minimap_img)
-            layer_timer.draw(game_time, minimap_bg)
+                layer_building.draw(game_time, minimap_img)
+                layer_ward.draw(game_time, minimap_img)
+                layer_markers.draw(game_time, minimap_img)
+                layer_shot.draw(game_time, minimap_img)
+                layer_torpedo.draw(game_time, minimap_img)
+                layer_ship.draw(game_time, minimap_img)
+                layer_smoke.draw(game_time, minimap_img)
+                layer_plane.draw(game_time, minimap_img)
+                layer_timer.draw(game_time, minimap_bg)
 
-            if self.logs:
-                layer_health.draw(game_time, minimap_bg)
-                layer_counter.draw(game_time, minimap_bg)
-                layer_frag.draw(game_time, minimap_bg)
+                if self.logs:
+                    layer_health.draw(game_time, minimap_bg)
+                    layer_counter.draw(game_time, minimap_bg)
+                    layer_frag.draw(game_time, minimap_bg)
 
-                layer_ribbon.draw(game_time, minimap_bg)
-                if self.enable_chat:
-                    layer_chat.draw(game_time, minimap_bg)
+                    layer_ribbon.draw(game_time, minimap_bg)
+                    if self.enable_chat:
+                        layer_chat.draw(game_time, minimap_bg)
 
-            return minimap_img, minimap_bg
+                return minimap_img, minimap_bg
 
-        def draw_interval_base(game_time, minimap_img, minimap_bg):
-            # Reuse the preallocated interval buffers instead of allocating two
-            # full-size images (and zero-filling them) for every interval; both
-            # are fully overwritten by the pastes below.
-            minimap_img.paste(self.minimap_fg, (0, 0))
-            minimap_bg.paste(self.minimap_bg, (0, 0))
+            def draw_interval_base(game_time, minimap_img, minimap_bg):
+                # Reuse the preallocated interval buffers instead of allocating two
+                # full-size images (and zero-filling them) for every interval; both
+                # are fully overwritten by the pastes below.
+                minimap_img.paste(self.minimap_fg, (0, 0))
+                minimap_bg.paste(self.minimap_bg, (0, 0))
 
-            if not self.is_operations:
-                layer_capture.draw(game_time, minimap_img)
-                layer_score.draw(game_time, minimap_bg)
+                if not self.is_operations:
+                    layer_capture.draw(game_time, minimap_img)
+                    layer_score.draw(game_time, minimap_bg)
 
-            layer_building.draw(game_time, minimap_img)
-            layer_ward.draw(game_time, minimap_img)
-            layer_timer.draw(game_time, minimap_bg)
+                layer_building.draw(game_time, minimap_img)
+                layer_ward.draw(game_time, minimap_img)
+                layer_timer.draw(game_time, minimap_bg)
 
-            if self.logs:
-                layer_health.draw(game_time, minimap_bg)
-                layer_counter.draw(game_time, minimap_bg)
-                layer_frag.draw(game_time, minimap_bg)
-                layer_ribbon.draw(game_time, minimap_bg)
-                if self.enable_chat:
-                    layer_chat.draw(game_time, minimap_bg)
+                if self.logs:
+                    layer_health.draw(game_time, minimap_bg)
+                    layer_counter.draw(game_time, minimap_bg)
+                    layer_frag.draw(game_time, minimap_bg)
+                    layer_ribbon.draw(game_time, minimap_bg)
+                    if self.enable_chat:
+                        layer_chat.draw(game_time, minimap_bg)
 
-            return minimap_img, minimap_bg
+                return minimap_img, minimap_bg
 
-        def draw_dynamic(game_time, minimap_img):
-            layer_markers.draw(game_time, minimap_img)
-            layer_shot.draw(game_time, minimap_img)
-            layer_torpedo.draw(game_time, minimap_img)
-            layer_ship.draw(game_time, minimap_img)
-            layer_smoke.draw(game_time, minimap_img)
-            layer_plane.draw(game_time, minimap_img)
+            def draw_dynamic(game_time, minimap_img):
+                layer_markers.draw(game_time, minimap_img)
+                layer_shot.draw(game_time, minimap_img)
+                layer_torpedo.draw(game_time, minimap_img)
+                layer_ship.draw(game_time, minimap_img)
+                layer_smoke.draw(game_time, minimap_img)
+                layer_plane.draw(game_time, minimap_img)
 
-        if interpolation == "native":
-            source_speed = speed if speed is not None else fps
-            self.frame_delta = source_speed / fps
-            timeline = native_timeline(event_keys, fps, source_speed)
-            normal_frame_count = max(
-                0, ceil((len(event_keys) - 1) * fps / source_speed)
-            )
-            prog = (
-                tqdm(timeline, total=normal_frame_count)
-                if self.use_tqdm
-                else timeline
-            )
-            has_active_interval = False
-            interval_map = Image.new("RGBA", self.minimap_fg.size)
-            interval_output = Image.new("RGBA", self.output_size)
-            interval_version = 0
-            dynamic_map = Image.new("RGBA", self.minimap_fg.size)
+            if interpolation == "native":
+                source_speed = speed if speed is not None else fps
+                self.frame_delta = source_speed / fps
+                timeline = native_timeline(event_keys, fps, source_speed)
+                normal_frame_count = max(
+                    0, ceil((len(event_keys) - 1) * fps / source_speed)
+                )
+                prog = (
+                    tqdm(timeline, total=normal_frame_count)
+                    if self.use_tqdm
+                    else timeline
+                )
+                has_active_interval = False
+                interval_map = Image.new("RGBA", self.minimap_fg.size)
+                interval_output = Image.new("RGBA", self.output_size)
+                interval_version = 0
+                dynamic_map = Image.new("RGBA", self.minimap_fg.size)
 
-            try:
                 for frame_index, current_key, next_key, alpha, first in prog:
                     update_progress(frame_index, normal_frame_count + 1)
                     if first:
@@ -1253,7 +1360,7 @@ class Renderer(RendererBase):
                         draw_dynamic(sample_key, dynamic_map)
                         if isinstance(video_writer, AsyncFrameWriter):
                             frame_buf = video_writer.get_buffer(
-                                self.output_size
+                                self.output_size, mode="RGB"
                             )
                             if (
                                 getattr(frame_buf, "_interval_ver", None)
@@ -1277,73 +1384,121 @@ class Renderer(RendererBase):
                 self._write_ending(
                     video_writer, minimap_img, minimap_bg, fps
                 )
-            finally:
-                video_writer.close()
-            return
+                return
 
-        prog = tqdm(event_keys) if self.use_tqdm else event_keys
-        total = len(event_keys)
+            prog = tqdm(event_keys) if self.use_tqdm else event_keys
+            total = len(event_keys)
 
-        for idx, game_time in enumerate(prog):
-            update_progress(idx, total)
-            self.conman.update(game_time)
-            minimap_img, minimap_bg = draw_frame(game_time)
+            for idx, game_time in enumerate(prog):
+                update_progress(idx, total)
+                self.conman.update(game_time)
+                minimap_img, minimap_bg = draw_frame(game_time)
 
-            self.conman.tick()
+                self.conman.tick()
 
-            if game_time == last_key:
-                timeline_fps = speed if speed is not None else fps
-                self._write_ending(
-                    video_writer, minimap_img, minimap_bg, timeline_fps
-                )
-            else:
-                minimap_bg.paste(minimap_img, self.map_origin)
-                self._write_frame(video_writer, minimap_bg)
-        video_writer.close()
+                if game_time == last_key:
+                    timeline_fps = speed if speed is not None else fps
+                    self._write_ending(
+                        video_writer, minimap_img, minimap_bg, timeline_fps
+                    )
+                elif isinstance(video_writer, AsyncFrameWriter):
+                    frame_buf = video_writer.get_buffer(
+                        self.output_size, mode="RGB"
+                    )
+                    frame_buf.paste(minimap_bg, (0, 0))
+                    frame_buf.paste(minimap_img, self.map_origin)
+                    frame_buf._interval_ver = None
+                    video_writer.send_pooled(frame_buf)
+                else:
+                    minimap_bg.paste(minimap_img, self.map_origin)
+                    self._write_frame(video_writer, minimap_bg)
+        finally:
+            video_writer.close()
 
     def _write_ending(
         self, video_writer, minimap_img, minimap_bg, timeline_fps
     ):
-        img_win = Image.new("RGBA", self.minimap_fg.size)
         font = self.resman.load_font("warhelios_bold.ttf", size=48)
-        player = self.replay_data.player_info[self.replay_data.owner_id]
-        team_id = self.replay_data.game_result.team_id
+        player = self.replay_data.player_info.get(self.replay_data.owner_id)
+        game_result = getattr(self.replay_data, "game_result", None)
+        team_id = (
+            getattr(game_result, "team_id", -1)
+            if game_result is not None
+            else -1
+        )
+        player_team_id = getattr(player, "team_id", None) if player else None
 
-        match team_id:
-            case a if a == player.team_id and a != -1:
-                text = "VICTORY"
-            case a if a != player.team_id and a != -1:
-                text = "DEFEAT"
-            case _:
-                text = "DRAW"
+        if team_id == -1 or player_team_id is None:
+            text = "DRAW"
+        elif team_id == player_team_id:
+            text = "VICTORY"
+        else:
+            text = "DEFEAT"
 
+        stroke_width = max(1, self.px(4))
         tw, th = map(lambda i: i / 2, font.getbbox(text)[2:])
         mid_x, mid_y = map(lambda i: i / 2, minimap_img.size)
         px, py = mid_x - tw, mid_y - th - self.px(6)
-        end_frame_count = round(3 * timeline_fps)
-        fade_frame_count = 1.5 * timeline_fps
+
+        tb = font.getbbox(text, stroke_width=stroke_width)
+        pad = stroke_width + 4
+        rx0 = max(0, floor(px + tb[0]) - pad)
+        ry0 = max(0, floor(py + tb[1]) - pad)
+        rx1 = min(minimap_img.width, ceil(px + tb[2]) + pad)
+        ry1 = min(minimap_img.height, ceil(py + tb[3]) + pad)
+
+        base_output = Image.new("RGB", self.output_size)
+        base_output.paste(minimap_bg, (0, 0))
+        base_output.paste(minimap_img, self.map_origin)
+        has_patch = rx1 > rx0 and ry1 > ry0
+        base_patch = (
+            minimap_img.crop((rx0, ry0, rx1, ry1)) if has_patch else None
+        )
+        patch_dest = (self.map_origin[0] + rx0, self.map_origin[1] + ry0)
+
+        end_frame_count = max(1, round(3 * timeline_fps))
+        fade_frame_count = max(1.0, 1.5 * timeline_fps)
         opaque_frame = None
         for i in range(end_frame_count):
-            per = min(1, i / fade_frame_count)
-            if per == 1 and opaque_frame is not None:
+            per = min(1.0, i / fade_frame_count)
+            if per == 1.0 and opaque_frame is not None:
                 video_writer.send(opaque_frame)
                 continue
-            frame_overlay = img_win.copy()
-            frame_draw = ImageDraw.Draw(frame_overlay)
-            frame_draw.text(
-                (px, py),
-                text=text,
-                font=font,
-                fill=(255, 255, 255, round(255 * per)),
-                stroke_width=max(1, self.px(4)),
-                stroke_fill=(*self.bg_color[:3], round(255 * per)),
-            )
-            frame = Image.alpha_composite(minimap_img, frame_overlay)
-            output = minimap_bg.copy()
-            output.paste(frame, self.map_origin)
-            frame_bytes = self._frame_bytes(output) if per == 1 else None
-            if per == 1:
-                opaque_frame = frame_bytes
-                video_writer.send(frame_bytes)
+
+            composited_patch = None
+            if base_patch is not None:
+                patch_overlay = Image.new("RGBA", base_patch.size, (0, 0, 0, 0))
+                patch_draw = ImageDraw.Draw(patch_overlay)
+                alpha_val = round(255 * per)
+                patch_draw.text(
+                    (px - rx0, py - ry0),
+                    text=text,
+                    font=font,
+                    fill=(255, 255, 255, alpha_val),
+                    stroke_width=stroke_width,
+                    stroke_fill=(*self.bg_color[:3], alpha_val),
+                )
+                composited_patch = Image.alpha_composite(
+                    base_patch, patch_overlay
+                )
+
+            if per == 1.0:
+                output = base_output.copy()
+                if composited_patch is not None:
+                    output.paste(composited_patch, patch_dest)
+                opaque_frame = self._frame_bytes(output)
+                video_writer.send(opaque_frame)
+            elif isinstance(video_writer, AsyncFrameWriter):
+                frame_buf = video_writer.get_buffer(
+                    self.output_size, mode="RGB"
+                )
+                frame_buf.paste(base_output, (0, 0))
+                if composited_patch is not None:
+                    frame_buf.paste(composited_patch, patch_dest)
+                frame_buf._interval_ver = None
+                video_writer.send_pooled(frame_buf)
             else:
+                output = base_output.copy()
+                if composited_patch is not None:
+                    output.paste(composited_patch, patch_dest)
                 self._write_frame(video_writer, output)
