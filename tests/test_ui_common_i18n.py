@@ -7,8 +7,7 @@ import pytest
 from PIL import Image, ImageFont
 
 import render as render_shim
-from renderer import cli as renderer_cli
-from renderer import i18n, ui_common
+from renderer import cli, i18n, ui_common
 from renderer.data import BattleResult, Events, PlayerInfo, ReplayData, Score, Vehicle
 from renderer.layers.health import LayerHealthBase
 from renderer.layers.score import LayerScoreBase
@@ -128,6 +127,26 @@ def test_draw_rounded_rect_aa_9slice_and_narrow_fallback():
     # Zero-area guard does not raise
     ui_common.draw_rounded_rect_aa(canvas, (10, 10, 10, 50), radius=8, fill="#ffffff")
 
+    # Partial adjacent rounded corners on narrow horizontal/vertical bars (Pillow 10-12 regression)
+    narrow_canvas = Image.new("RGBA", (120, 120), (10, 15, 25, 255))
+    for corners in (
+        (True, False, False, True),
+        (False, True, True, False),
+        (True, True, False, False),
+        (False, False, True, True),
+    ):
+        for box in ((10, 10, 90, 26), (10, 10, 26, 90), (10, 10, 16, 16)):
+            for outline in (None, (72, 188, 236, 255)):
+                ui_common.draw_rounded_rect_aa(
+                    narrow_canvas,
+                    box,
+                    radius=10,
+                    fill=(24, 36, 52, 235),
+                    outline=outline,
+                    width=2,
+                    corners=corners,
+                )
+
 
 @pytest.mark.unit
 def test_text_fitting_wrapping_and_coords():
@@ -243,11 +262,11 @@ def test_i18n_four_language_catalog_parity_and_lookups():
 
 @pytest.mark.unit
 def test_cli_compat_shim_and_equidistant_points_types():
-    assert render_shim.resolution is renderer_cli.resolution
-    assert render_shim.main is renderer_cli.main
+    assert render_shim.resolution is cli.resolution
+    assert render_shim.main is cli.main
     assert render_shim.resolution("1920x1200") == (1920, 1200)
 
-    parser = renderer_cli.build_parser()
+    parser = cli.build_parser()
     ns = parser.parse_args(["--replay", "sample.wowsreplay"])
     assert ns.resolution == (1920, 1200)
     assert ns.fps == 60

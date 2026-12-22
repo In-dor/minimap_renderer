@@ -42,7 +42,7 @@ def _normalize_rgba(color: ColorLike) -> tuple[int, int, int, int] | None:
 
 
 def _normalize_xy(xy: RectXY) -> tuple[int, int, int, int]:
-    if len(xy) == 2 and isinstance(xy[0], (list, tuple)):
+    if len(xy) == 2 and isinstance(xy[0], list | tuple):
         (x0, y0), (x1, y1) = xy  # type: ignore[misc]
     else:
         x0, y0, x1, y1 = xy  # type: ignore[misc]
@@ -71,7 +71,9 @@ def _draw_rounded_rectangle_compat(
         )
         return
 
-    if _ROUNDED_RECT_SUPPORTS_CORNERS:
+    # Pillow 10-12 native rounded_rectangle(..., corners=partial) skips full_x/full_y
+    # clamping when radius * 2 >= min(w, h) - 1, raising ValueError on inverted bounds.
+    if _ROUNDED_RECT_SUPPORTS_CORNERS and radius * 2 < min(x1 - x0, y1 - y0) - 1:
         draw.rounded_rectangle(
             (x0, y0, x1, y1),
             radius=radius,
@@ -126,22 +128,22 @@ def _draw_rounded_rectangle_compat(
         tx0 = (x0 + r + 1) if tl else x0
         tx1 = (x1 - r - 1) if tr else x1
         if tx0 <= tx1:
-            draw.rectangle((tx0, y0, tx1, y0 + width - 1), fill=outline)
+            draw.rectangle((tx0, y0, tx1, min(y1, y0 + width - 1)), fill=outline)
 
         bx0 = (x0 + r + 1) if bl else x0
         bx1 = (x1 - r - 1) if br else x1
         if bx0 <= bx1:
-            draw.rectangle((bx0, y1 - width + 1, bx1, y1), fill=outline)
+            draw.rectangle((bx0, max(y0, y1 - width + 1), bx1, y1), fill=outline)
 
         ly0 = (y0 + r + 1) if tl else y0
         ly1 = (y1 - r - 1) if bl else y1
         if ly0 <= ly1:
-            draw.rectangle((x0, ly0, x0 + width - 1, ly1), fill=outline)
+            draw.rectangle((x0, ly0, min(x1, x0 + width - 1), ly1), fill=outline)
 
         ry0 = (y0 + r + 1) if tr else y0
         ry1 = (y1 - r - 1) if br else y1
         if ry0 <= ry1:
-            draw.rectangle((x1 - width + 1, ry0, x1, ry1), fill=outline)
+            draw.rectangle((max(x0, x1 - width + 1), ry0, x1, ry1), fill=outline)
 
 
 @lru_cache(maxsize=256)
