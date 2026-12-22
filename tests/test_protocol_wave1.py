@@ -580,7 +580,7 @@ def test_concurrent_multithreaded_parsing_isolation_and_hooks():
 
 
 def test_all_52_replays_strict_mode_zero_errors_and_zero_unknown_deaths(caplog):
-    replays = sorted(glob.glob(os.path.join(REPLAY_DIR, "*.wowsreplay")))
+    replays = sorted(glob.glob(os.path.join(glob.escape(REPLAY_DIR), "*.wowsreplay")))
     assert len(replays) == 52
 
     with caplog.at_level(logging.WARNING):

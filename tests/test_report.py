@@ -459,10 +459,17 @@ def test_const_and_report_truth_tables_and_post_battle_accessor():
 def test_s3_58_versions_json_restoration_and_resman_features():
     """Verify all 58 versions x 9 S3 JSONs restore cleanly, plus resman caches & fallbacks."""
     versions_root = Path(__file__).resolve().parents[1] / "src" / "renderer" / "versions"
-    versions = sorted(
-        [p.name for p in versions_root.iterdir() if p.is_dir() and p.name != "__pycache__"],
+    versioned_dirs = sorted(
+        [
+            p.name
+            for p in versions_root.iterdir()
+            if p.is_dir() and (p / "resources").is_dir()
+        ],
         key=lambda v: tuple(int(x) for x in v.split("_")),
     )
+    # 57 versioned resource dirs (0_11_7..15_11_0) + base 0_11_6 (served from renderer/resources)
+    assert len(versioned_dirs) == 57
+    versions = ["0_11_6", *versioned_dirs]
     assert len(versions) == 58
 
     json_names = (
