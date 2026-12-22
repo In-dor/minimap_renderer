@@ -391,22 +391,37 @@ def _sync_spaces(extract_root: Path, repo_root: Path, *, dry_run: bool = False) 
     shutil.copytree(maps_spaces, renderer_spaces)
 
 
+_LOCALE_DIR_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "zh": ("zh_sg", "zh_cn", "zh"),
+    "zh_sg": ("zh_sg", "zh_cn", "zh"),
+    "zh_cn": ("zh_cn", "zh_sg", "zh"),
+    "ja": ("ja", "jp"),
+    "jp": ("ja", "jp"),
+    "ko": ("ko", "kr"),
+    "kr": ("ko", "kr"),
+    "en": ("en", "en_us", "en_gb"),
+}
+
+
 def _locate_locale_mo(
     wows_path: Path | None, bin_num: str | None, locale: str, fallback_mo: Path | None
 ) -> Path | None:
     if wows_path is not None and bin_num is not None:
-        direct = (
-            wows_path
-            / "bin"
-            / bin_num
-            / "res"
-            / "texts"
-            / locale
-            / "LC_MESSAGES"
-            / "global.mo"
-        )
-        if direct.is_file():
-            return direct
+        key = locale.strip().lower().replace("-", "_")
+        candidates = _LOCALE_DIR_CANDIDATES.get(key, (locale,))
+        for cand in candidates:
+            direct = (
+                wows_path
+                / "bin"
+                / bin_num
+                / "res"
+                / "texts"
+                / cand
+                / "LC_MESSAGES"
+                / "global.mo"
+            )
+            if direct.is_file():
+                return direct
     if fallback_mo is not None and fallback_mo.is_file() and normalize_locale_code(locale) == "en":
         return fallback_mo
     return None
@@ -433,8 +448,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--locales",
-        default="en,zh_cn,ja,ko",
-        help="Comma-separated locales for offline i18n catalogs (default: en,zh_cn,ja,ko)",
+        default="en,zh_sg,ja,ko",
+        help="Comma-separated locales for offline i18n catalogs (default: en,zh_sg,ja,ko)",
     )
     parser.add_argument(
         "--replay",
@@ -571,6 +586,7 @@ def run_update(args: argparse.Namespace) -> int:
                         lang=loc,
                         repo=repo,
                         output_dir=i18n_out,
+                        write_ships=False,
                     )
         else:
             LOGGER.warning("GameParams.data not found at %s; skipped dataset generation", gp_path)

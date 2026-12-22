@@ -217,8 +217,8 @@ def render_hp_timeline_card(
     py0_top = card_y + header_h + 24
     py1_bot = card_y + card_h - 26
     total_plot_h = max(120, py1_bot - py0_top)
-    bot_h = max(62, min(92, round(total_plot_h * 0.30)))
-    gap_mid = 22
+    bot_h = max(62, min(84, round(total_plot_h * 0.28)))
+    gap_mid = 34
     py1_top = py1_bot - bot_h - gap_mid
     py0_bot = py1_top + gap_mid
     ph_top = max(80, py1_top - py0_top)
@@ -247,7 +247,8 @@ def render_hp_timeline_card(
         )
         lbl = f"{pct}%"
         lw = ui_common.text_width(lbl, f_axis)
-        draw.text((px0 - lw - 10, gy - 7), lbl, fill=(125, 142, 162), font=f_axis)
+        lbl_y = gy - 11 if pct == 0 else gy - 7
+        draw.text((px0 - lw - 10, lbl_y), lbl, fill=(125, 142, 162), font=f_axis)
 
     # Shared vertical time grid lines across both subplots + bottom X-axis labels
     step_sec = 60 if dur <= 360 else (120 if dur <= 720 else 180)
@@ -492,8 +493,8 @@ def render_hp_timeline_card(
     draw.text((px1 + 8, end_ay - 8), ally_call, fill=ALLY_GREEN, font=f_al)
     draw.text((px1 + 8, end_ey - 8), enemy_call, fill=ENEMY_RED, font=f_en)
 
-    # --- MIDDLE STRIP LABELS ---
-    mid_lbl_y = py1_top + 4
+    # --- MIDDLE STRIP LABELS (anchored cleanly above lower subplot, clear of upper 0% axis) ---
+    mid_lbl_y = py0_bot - 20
     dmg_sub_lbl = i18n.t("report.timeline_dmg_short", lang)
     f_sub = assets.font(12, dmg_sub_lbl)
     draw.text((px0, mid_lbl_y), dmg_sub_lbl, fill=ACCENT_CYAN, font=f_sub)
@@ -521,11 +522,14 @@ def render_hp_timeline_card(
 
     # --- LOWER SUBPLOT: Recorder Cumulative Damage Gradient Area + 60s DPM Bars ---
     draw.line([(px0, py0_bot), (px1, py0_bot)], fill=(34, 48, 66, 180), width=1)
+    mid_bot_y = py0_bot + ph_bot // 2
+    draw.line([(px0, mid_bot_y), (px1, mid_bot_y)], fill=(28, 42, 58, 120), width=1)
     draw.line([(px0, py1_bot), (px1, py1_bot)], fill=(65, 88, 116, 220), width=1)
 
     max_cumul = max((d for _, d in dmg_timeline), default=0.0)
     owner_final_dmg = float(data.get("owner", {}).get("total_dmg", max_cumul) or max_cumul)
-    y_max_cumul = max(max_cumul, 1.0)
+    display_max_dmg = max(max_cumul, owner_final_dmg)
+    y_max_cumul = max(display_max_dmg, 1.0)
     max_bucket_delta = max((b[2] for b in buckets), default=0.0)
 
     bot_overlay = Image.new("RGBA", (pw, ph_bot), (0, 0, 0, 0))
@@ -594,20 +598,20 @@ def render_hp_timeline_card(
         )
         draw.text((pk_x, pk_y), pk_txt, fill=GOLD, font=f_pk)
 
-    # Left & Right edge labels for lower subplot
-    dpm_y_lbl = _format_compact_dmg(max_cumul) if max_cumul > 0 else "0"
+    # Left & Right edge labels for lower subplot (unified final-damage scale, zero conflict)
+    dpm_y_lbl = _format_compact_dmg(display_max_dmg) if display_max_dmg > 0 else "0"
     dlw = ui_common.text_width(dpm_y_lbl, f_axis)
-    draw.text((px0 - dlw - 10, py0_bot - 2), dpm_y_lbl, fill=(115, 165, 185), font=f_axis)
+    draw.text((px0 - dlw - 10, py0_bot + 1), dpm_y_lbl, fill=(115, 165, 185), font=f_axis)
     z_lw = ui_common.text_width("0", f_axis)
     draw.text((px0 - z_lw - 10, py1_bot - 12), "0", fill=(105, 125, 145), font=f_axis)
 
-    tot_call = _format_compact_dmg(owner_final_dmg)
-    draw.text((px1 + 8, py0_bot + 4), tot_call, fill=ACCENT_CYAN_BRIGHT, font=f_end_lbl)
+    tot_call = _format_compact_dmg(display_max_dmg)
+    draw.text((px1 + 8, py0_bot + 1), tot_call, fill=ACCENT_CYAN_BRIGHT, font=f_end_lbl)
     if peak_dpm > 0:
         dpm_lbl = f"{i18n.t('report.timeline_dpm', lang)} {_format_compact_dmg(peak_dpm)}"
         f_dpm = assets.font(11, dpm_lbl)
         safe_dpm = ui_common.fit_text_ellipsis(dpm_lbl, f_dpm, 74)
-        draw.text((px1 + 8, py1_bot - 18), safe_dpm, fill=(225, 195, 85), font=f_dpm)
+        draw.text((px1 + 8, py1_bot - 16), safe_dpm, fill=(225, 195, 85), font=f_dpm)
 
 
 __all__ = ["render_hp_timeline_card"]

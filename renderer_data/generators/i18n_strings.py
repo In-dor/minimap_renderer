@@ -61,14 +61,40 @@ _LOCALE_TO_LANG: dict[str, str] = {
 }
 
 _SKIP_SUFFIXES = (
+    "_DESC",
     "_DESCR",
     "_DESCRIPTION",
     "_CONDITION",
     "_HINT",
     "_SHORT",
     "_TIP",
-    "_FULL",
     "_TITLE",
+)
+
+_SKIP_ACH_PREFIXES = (
+    "DESCRIPTION_",
+    "DESCR_",
+    "DESC_",
+    "CONDITION_",
+    "RESTRICTIONS_",
+    "SUBGROUP_",
+    "TYPE_",
+    "GROUP_",
+    "TIP_",
+    "HINT_",
+)
+
+_SKIP_ACH_EXACT = frozenset(
+    {
+        "DATE_COLON",
+        "GIVEN_ONCE",
+        "LAST_TIME",
+        "MULTIPLE",
+        "MULTIPLE_PER_BATTLE",
+        "OUT_OF_DATE",
+        "SINGLE_PER_BATTLE",
+        "TOTAL_COUNT",
+    }
 )
 
 _SHIP_INDEX_RE = re.compile(r"^IDS_(P[A-Z]{2,3}\d{3})$")
@@ -87,13 +113,24 @@ def _should_skip_suffix(key: str) -> bool:
     return any(upper.endswith(sfx) for sfx in _SKIP_SUFFIXES)
 
 
+def _should_skip_achievement_code(code: str) -> bool:
+    upper = code.upper()
+    if upper in _SKIP_ACH_EXACT:
+        return True
+    if any(upper.startswith(pfx) for pfx in _SKIP_ACH_PREFIXES):
+        return True
+    return _should_skip_suffix(upper)
+
+
 def create_i18n_strings_data(
     mo_path: str | os.PathLike[str],
     lang: str,
     repo: GameParamsRepository | None = None,
     output_dir: str | os.PathLike[str] | None = None,
+    *,
+    write_ships: bool = True,
 ) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
-    """Extract compact offline game_{lang}.json and ships_{lang}.json from a WoWS global.mo."""
+    """Extract compact offline game_{lang}.json (and optional ships_{lang}.json) from global.mo."""
     norm_lang = normalize_locale_code(lang)
     LOGGER.info("Creating i18n strings data for lang=%s from %s...", norm_lang, mo_path)
 
@@ -116,8 +153,11 @@ def create_i18n_strings_data(
     tasks: dict[str, str] = {}
     ships: dict[str, str] = {}
 
-    for msgid, msgstr in catalog.items():
-        if not msgid or not msgstr:
+    for msgid, raw_msgstr in catalog.items():
+        if not msgid or not raw_msgstr:
+            continue
+        msgstr = raw_msgstr.strip()
+        if not msgstr:
             continue
 
         if msgid.startswith("IDS_SPACES/"):
@@ -125,15 +165,16 @@ def create_i18n_strings_data(
             if code and not _should_skip_suffix(code):
                 maps[code] = msgstr
         elif msgid.startswith("IDS_SCENARIO_"):
-            if not _should_skip_suffix(msgid):
-                scenarios[msgid] = msgstr
+            code = msgid[len("IDS_SCENARIO_"):]
+            if code and not _should_skip_suffix(code):
+                scenarios[code] = msgstr
         elif msgid.startswith("IDS_ACHIEVEMENT_"):
             code = msgid[len("IDS_ACHIEVEMENT_"):]
-            if code and not _should_skip_suffix(code):
+            if code and not _should_skip_achievement_code(code):
                 achievements[code] = msgstr
         elif msgid.startswith("IDS_BATTLE_TASK_TEXT_"):
             short_id = msgid[len("IDS_BATTLE_TASK_TEXT_"):]
-            if short_id:
+            if short_id and not _should_skip_suffix(short_id):
                 tasks[short_id] = msgstr
         elif msgid.startswith("IDS_"):
             bare = msgid[4:]
@@ -146,15 +187,17 @@ def create_i18n_strings_data(
                     ships[m.group(1)] = msgstr
 
     game_catalog: dict[str, Any] = {
-        "maps": maps,
-        "scenarios": scenarios,
-        "achievements": achievements,
-        "tasks": tasks,
+        "maps": dict(sorted(maps.items())),
+        "scenarios": dict(sorted(scenarios.items())),
+        "achievements": dict(sorted(achievements.items())),
+        "tasks": dict(sorted(tasks.items())),
     }
+    ships = dict(sorted(ships.items()))
 
     with open(out_dir / f"game_{norm_lang}.json", "w", encoding="utf-8") as f:
         json.dump(game_catalog, f, ensure_ascii=False, separators=(",", ":"))
-    with open(out_dir / f"ships_{norm_lang}.json", "w", encoding="utf-8") as f:
-        json.dump(ships, f, ensure_ascii=False, separators=(",", ":"))
+    if write_ships:
+        with open(out_dir / f"ships_{norm_lang}.json", "w", encoding="utf-8") as f:
+            json.dump(ships, f, ensure_ascii=False, separators=(",", ":"))
 
     return game_catalog, ships

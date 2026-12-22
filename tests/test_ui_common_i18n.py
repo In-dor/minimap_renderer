@@ -220,13 +220,15 @@ def test_i18n_four_language_catalog_parity_and_lookups():
     assert i18n.t("quick_cmd.sector", "zh", grid="D4") == "注意扇区 [D4]"
     assert i18n.t("nonexistent.key", "ja", default="fallback") == "fallback"
 
-    # Ground-truth map corrections
+    # Ground-truth official map lookups (aligned with WoWS zh_sg / en global.mo)
     assert i18n.map_name("28_naval_mission", "en") == "Tears of the Desert"
     assert i18n.map_name("28_naval_mission", "zh") == "荒漠之泪"
     assert i18n.map_name("41_Conquest", "en") == "Trident"
     assert i18n.map_name("41_Conquest", "zh") == "三叉戟"
     assert i18n.map_name("52_Britain", "en") == "Crash Zone Alpha"
-    assert i18n.map_name("52_Britain", "zh") == "阿尔法碰撞区"
+    assert i18n.map_name("52_Britain", "zh") == "阿尔法冲撞区"
+    assert i18n.map_name("40_Okinawa", "zh") == "冲绳岛"
+    assert i18n.map_name("22_tierra_del_fuego", "zh") == "火焰之岛"
     assert i18n.map_name("53_Shoreside", "en") == "Northern Waters"
     assert i18n.map_name("56_AngelWings", "en") == "Sunset Isles"
     assert i18n.map_name("r01_military_navigation", "en") == "Riposte"
@@ -234,18 +236,39 @@ def test_i18n_four_language_catalog_parity_and_lookups():
     assert i18n.map_name("e13_Space_1_Defence", "en") == "Planet Vulcan"
     assert i18n.map_name("99_custom_map", "en") == "99 custom map"
 
-    # Scenario & achievement lookups (including corrected truth-table entries)
+    # Scenario & official WoWS client achievement lookups (zh_sg / en / ja / ko)
     assert i18n.scenario_name("domination_3point", "en") == "Domination (3 Caps)"
     assert i18n.scenario_name("ww2_operation_custom", "zh") == "行动剧情"
     assert i18n.scenario_name("", "en") == "Standard Battle"
 
-    assert i18n.achievement_name("WARRIOR", "zh") == "海怪出没"
+    assert i18n.achievement_name("WITHERING", "zh") == "天灾人祸"
+    assert i18n.achievement_name("WITHERER", "zh") == "天灾人祸"
+    assert i18n.achievement_name("WITHERING", "ja") == "災害誘発"
+    assert i18n.achievement_name("WITHERING", "ko") == "고사"
+    assert i18n.achievement_name("MAIN_CALIBER", "zh") == "重创"
+    assert i18n.achievement_name("WARRIOR", "zh") == "海怪出没！"
     assert i18n.achievement_name("WARRIOR", "en") == "Kraken Unleashed!"
-    assert i18n.achievement_name("SUPPORT", "zh") == "联盟支持"
-    assert i18n.achievement_name("HEADBUTT", "zh") == "虎口余生"
+    assert i18n.achievement_name("SUPPORT", "zh") == "支援"
+    assert i18n.achievement_name("DREADNOUGHT", "zh") == "无人能挡"
+    assert i18n.achievement_name("FIREPROOF", "zh") == "耐火专精"
     assert i18n.achievement_name("UNSINKABLE", "zh") == "永不沉没"
-    assert i18n.achievement_name("ONE_SOLDIER_IN_THE_FIELD", "zh") == "孤胆英雄"
+    assert i18n.achievement_name("HEADBUTT", "zh") == "不死鸟"
+    assert i18n.achievement_name("INSTANT_KILL", "zh") == "毁灭打击"
+    assert i18n.achievement_name("DEVASTATING_STRIKE", "zh") == "毁灭打击"
+    assert i18n.achievement_name("DOUBLE_KILL", "zh") == "一炮双响"
+    assert i18n.achievement_name("FIRST_BLOOD", "zh") == "第一滴血"
+    assert i18n.achievement_name("ONE_SOLDIER_IN_THE_FIELD", "zh") == "以一当十"
+    assert i18n.achievement_name("CLEAR_SKY", "zh") == "晴空万里"
+    assert i18n.achievement_name("ARSONIST", "zh") == "纵火犯"
+    assert i18n.achievement_name("LIQUIDATOR", "zh") == "进水专家"
+    assert i18n.achievement_name("ATBA_CALIBER", "zh") == "近战专家"
+    assert i18n.achievement_name("CLOSE_QUARTERS", "zh") == "近战专家"
+    assert i18n.achievement_name("DETONATED", "zh") == "爆破手"
+    assert i18n.achievement_name("RETRIBUTION", "zh") == "轻伤不下火线！"
+    assert i18n.achievement_name("IT_IS_JUST_A_FLESH_WOUND", "zh") == "轻伤不下火线！"
+    assert i18n.achievement_name("AIRDEFENSEEXPERT", "zh") == "对空防御专家"
     assert i18n.achievement_name("IDS_ACHIEVEMENT_MAIN_CALIBER", "ja") == "大口径"
+    assert i18n.achievement_name("STRATOPS_USSR_SS_EA_FULL", "zh") == "群岛英雄：海上制霸"
 
     # Packaged offline game_{zh,en,ja,ko}.json catalogs exist, stay <460 KB, and resolve tasks
     from pathlib import Path
@@ -257,13 +280,20 @@ def test_i18n_four_language_catalog_parity_and_lookups():
         gcat = i18n.load_game_catalog(lang)
         for sec in ("maps", "scenarios", "achievements", "tasks"):
             assert isinstance(gcat.get(sec), dict) and len(gcat[sec]) > 0
-            assert not any(k.endswith(("_DESC", "_DESCR", "_DESCRIPTION")) for k in gcat[sec])
+            assert not any(
+                k.endswith(("_DESC", "_DESCR", "_DESCRIPTION", "_CONDITION"))
+                for k in gcat[sec]
+            )
+        assert not any(
+            k.startswith(("DESCRIPTION_", "DESCR_", "CONDITION_"))
+            for k in gcat["achievements"]
+        )
+        assert len(gcat["achievements"]) >= 435
     assert i18n.task_name("OP_09_MAIN_TASK", "en") == "Escort Ruan to the designated sector"
-    assert "鲁昂" in i18n.task_name("OP_09_MAIN_TASK", "zh")
-    assert "ルアン" in i18n.task_name("OP_09_MAIN_TASK", "ja")
-    assert "루앙" in i18n.task_name("OP_09_MAIN_TASK", "ko")
-    # Unseen task in game_zh falls back cleanly to game_en.json
-    assert i18n.task_name("000_001_MAIN_TASK", "zh") == "Escort Transylvania"
+    assert i18n.task_name("OP_09_MAIN_TASK", "zh") == "护送Ruan到指定区域"
+    assert i18n.task_name("OP_09_MAIN_TASK", "ja") == "Ruan を指定のセクターまで護送せよ"
+    assert i18n.task_name("OP_09_MAIN_TASK", "ko") == "지정 구역까지 Ruan 호위"
+    assert i18n.task_name("000_001_MAIN_TASK", "zh") == "护卫特兰西瓦尼亚"
 
     # Optional game/ships catalog hook + fallback
     assert i18n.task_name(42, "zh", fallback="Destroy transports") == "Destroy transports"

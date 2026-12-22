@@ -202,36 +202,68 @@ def scenario_name(scenario_code: str, lang: str = DEFAULT_LANG) -> str:
     return scenario_code
 
 
+# Common English display-name aliases mapped to canonical WoWS IDS_ACHIEVEMENT_* codes.
+_ACHIEVEMENT_ALIASES: dict[str, str] = {
+    "WITHERER": "WITHERING",
+    "DEVASTATING_STRIKE": "INSTANT_KILL",
+    "CLOSE_QUARTERS": "ATBA_CALIBER",
+    "CLOSE_QUARTERS_EXPERT": "ATBA_CALIBER",
+    "DETONATION": "DETONATED",
+    "IT_IS_JUST_A_FLESH_WOUND": "RETRIBUTION",
+    "HIGH_CALIBER": "MAIN_CALIBER",
+    "KRAKEN": "WARRIOR",
+    "CONFEDERATE": "SUPPORT",
+    "DIE_HARD": "HEADBUTT",
+    "SOLO_WARRIOR": "ONE_SOLDIER_IN_THE_FIELD",
+}
+
+
 def achievement_name(ach_code: str, lang: str = DEFAULT_LANG) -> str:
-    """Returns localized achievement / medal title."""
+    """Returns localized achievement / medal title (official game catalog prioritized)."""
     if not ach_code:
         return ""
     norm = normalize_lang(lang)
     code_up = ach_code.upper()
     if code_up.startswith("IDS_ACHIEVEMENT_"):
         code_up = code_up[len("IDS_ACHIEVEMENT_"):]
+    canonical = _ACHIEVEMENT_ALIASES.get(code_up, code_up)
 
-    # 1. Generated game catalog for target language
+    # 1. Official generated game catalog for target language
     game_achs = load_game_catalog(norm).get("achievements", {})
-    for cand in (code_up, ach_code, f"IDS_ACHIEVEMENT_{code_up}"):
+    for cand in (
+        code_up,
+        canonical,
+        ach_code,
+        f"IDS_ACHIEVEMENT_{code_up}",
+        f"IDS_ACHIEVEMENT_{canonical}",
+    ):
         if cand in game_achs:
             return game_achs[cand]
 
-    # 2. Built-in ui_{lang}.json
-    ui_key = f"achievement.{code_up}"
-    val = load_ui_catalog(norm).get(ui_key)
-    if val is not None:
-        return val
+    # 2. Built-in ui_{lang}.json fallback
+    ui_cat = load_ui_catalog(norm)
+    for ui_key in (f"achievement.{code_up}", f"achievement.{canonical}"):
+        val = ui_cat.get(ui_key)
+        if val is not None:
+            return val
 
-    # 3. English fallback
+    # 3. English fallback (official game_en -> ui_en)
     if norm != "en":
         en_achs = load_game_catalog("en").get("achievements", {})
-        for cand in (code_up, ach_code, f"IDS_ACHIEVEMENT_{code_up}"):
+        for cand in (
+            code_up,
+            canonical,
+            ach_code,
+            f"IDS_ACHIEVEMENT_{code_up}",
+            f"IDS_ACHIEVEMENT_{canonical}",
+        ):
             if cand in en_achs:
                 return en_achs[cand]
-        en_val = load_ui_catalog("en").get(ui_key)
-        if en_val is not None:
-            return en_val
+        en_ui = load_ui_catalog("en")
+        for ui_key in (f"achievement.{code_up}", f"achievement.{canonical}"):
+            en_val = en_ui.get(ui_key)
+            if en_val is not None:
+                return en_val
 
     return code_up.replace("_", " ").title()
 

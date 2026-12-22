@@ -108,10 +108,10 @@ def _extract_owner_ribbons(
         "non_penetration": 0,
     }
     mc_keys = {
-        14: "shatter",
-        15: "overpenetration",
-        16: "ricochet",
-        17: "penetration",
+        14: "overpenetration",
+        15: "penetration",
+        16: "shatter",
+        17: "ricochet",
         28: "non_penetration",
     }
     if not isinstance(owner_ribbons_raw, dict):

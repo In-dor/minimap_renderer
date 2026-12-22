@@ -405,14 +405,16 @@ def test_const_and_report_truth_tables_and_post_battle_accessor():
         assert wid in const.WEAPON_CATEGORY_MAP
 
     assert _resolve_map_title("41_Conquest") == "三叉戟"
-    assert _resolve_map_title("52_Britain") == "阿尔法碰撞区"
-    assert MAP_NAMES["e01_Jacuzzi"] == "浴缸大作战"
-    assert MAP_NAMES["e13_Space_1_Defence"] == "瓦肯星"
-    assert _resolve_achievement_title("WARRIOR") == "海怪出没"
-    assert _resolve_achievement_title("SUPPORT") == "联盟支持"
-    assert _resolve_achievement_title("HEADBUTT") == "虎口余生"
+    assert _resolve_map_title("52_Britain") == "阿尔法冲撞区"
+    assert MAP_NAMES["e01_Jacuzzi"] == "浴缸"
+    assert MAP_NAMES["e13_Space_1_Defence"] == "瓦肯行星"
+    assert _resolve_achievement_title("WITHERING") == "天灾人祸"
+    assert _resolve_achievement_title("MAIN_CALIBER") == "重创"
+    assert _resolve_achievement_title("WARRIOR") == "海怪出没！"
+    assert _resolve_achievement_title("SUPPORT") == "支援"
+    assert _resolve_achievement_title("HEADBUTT") == "不死鸟"
     assert _resolve_achievement_title("UNSINKABLE") == "永不沉没"
-    assert _resolve_achievement_title("ONE_SOLDIER_IN_THE_FIELD") == "孤胆英雄"
+    assert _resolve_achievement_title("ONE_SOLDIER_IN_THE_FIELD") == "以一当十"
     for fake_key in (
         "CONFEDERATE",
         "DIE_HARD",
@@ -754,8 +756,13 @@ def test_four_languages_render_1511_and_hero_metrics(tmp_path):
         assert ow["capture_points"] == 0
         assert ow["defense_points"] == 0
         assert ow["spotted_count"] == 1
-        pen_keys = [item["key"] for item in ow["main_caliber_penetration"]]
-        assert "penetration" in pen_keys and "overpenetration" in pen_keys
+        pen_map = {item["key"]: item["count"] for item in ow["main_caliber_penetration"]}
+        assert pen_map == {
+            "penetration": 14,
+            "overpenetration": 16,
+            "ricochet": 10,
+            "non_penetration": 1,
+        }
 
         # Dual-layer timeline data populated
         tac = data["tactical"]
@@ -998,3 +1005,43 @@ def test_dual_layer_timeline_helpers_and_unique_triggers_hook(tmp_path):
         },
         en_assets,
     )
+
+
+@pytest.mark.unit
+def test_main_caliber_penetration_ribbon_id_mapping():
+    """Verify exact WoWS ribbon IDs: 14=overpen, 15=pen, 16=shatter, 17=ricochet, 28=non_pen."""
+    from renderer.report.extractor import _extract_owner_ribbons
+
+    # Okinawa 15.11.0 real owner ribbon counts
+    ribbons, details, pen = _extract_owner_ribbons(
+        {8: 2, 14: 5, 15: 138, 16: 36, 17: 3, 28: 3},
+        lang="zh",
+    )
+    assert ribbons["citadel"] == 2
+    assert ribbons["main_caliber"] == 185
+    pen_map = {item["key"]: item["count"] for item in pen}
+    assert pen_map == {
+        "citadel": 2,
+        "penetration": 138,
+        "overpenetration": 5,
+        "ricochet": 3,
+        "shatter": 36,
+        "non_penetration": 3,
+    }
+    assert details == {
+        "过穿": 5,
+        "贯穿": 138,
+        "碎弹": 36,
+        "跳弹": 3,
+        "未穿": 3,
+    }
+
+    # Togasa Land of Fire 15.11.0 real owner ribbon counts
+    ribbons2, _, pen2 = _extract_owner_ribbons({14: 3, 15: 53, 16: 26, 28: 1}, lang="zh")
+    assert ribbons2["main_caliber"] == 83
+    assert {item["key"]: item["count"] for item in pen2} == {
+        "penetration": 53,
+        "overpenetration": 3,
+        "shatter": 26,
+        "non_penetration": 1,
+    }
