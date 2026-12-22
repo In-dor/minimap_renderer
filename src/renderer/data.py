@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 
 
 class Units(NamedTuple):
@@ -20,15 +20,15 @@ class Units(NamedTuple):
 
 
 class Skills(NamedTuple):
-    AirCarrier: list[int] = []
-    Battleship: list[int] = []
-    Cruiser: list[int] = []
-    Destroyer: list[int] = []
-    Auxiliary: list[int] = []
-    Submarine: list[int] = []
+    AirCarrier: tuple[int, ...] = ()
+    Battleship: tuple[int, ...] = ()
+    Cruiser: tuple[int, ...] = ()
+    Destroyer: tuple[int, ...] = ()
+    Auxiliary: tuple[int, ...] = ()
+    Submarine: tuple[int, ...] = ()
 
-    def by_species(self, species: str) -> list[int]:
-        return self.__getattribute__(species)
+    def by_species(self, species: str) -> tuple[int, ...]:
+        return getattr(self, species)
 
 
 class PlayerInfo(NamedTuple):
@@ -47,13 +47,15 @@ class PlayerInfo(NamedTuple):
     is_bot: bool
     ship_params_id: int
     relation: int
-    hull: Optional[int]
+    hull: int | None
     abilities: tuple
     modernization: tuple
     ship_components: dict
     skills: Skills = Skills()
     units: Units = Units()
     signals: tuple = ()
+    crew_params_id: int = 0
+    extra_units: tuple[int, ...] = ()
 
 
 class Vehicle(NamedTuple):
@@ -78,10 +80,11 @@ class Vehicle(NamedTuple):
 
     def __lt__(self, other):
         if isinstance(other, self.__class__):
-            return (self.is_alive < other.is_alive) or (
-                self.is_visible < other.is_visible
+            return (self.is_alive, self.is_visible) < (
+                other.is_alive,
+                other.is_visible,
             )
-        raise TypeError
+        return NotImplemented
 
 
 class BuildingInfo(NamedTuple):
@@ -238,7 +241,7 @@ class Events(NamedTuple):
     evt_frag: list[Frag]
     evt_ribbon: dict
     evt_achievement: dict
-    evt_times_to_win: Optional[tuple[float, float]]
+    evt_times_to_win: tuple[float, float] | None
     evt_chat: list[Message]
     evt_acoustic_torpedo: dict[int, AcousticTorpedo]
     last_frame: bool = False
@@ -259,3 +262,4 @@ class ReplayData(NamedTuple):
     player_info: dict[int, PlayerInfo]
     building_info: dict[int, BuildingInfo]
     events: dict[int, Events]
+    extra_blocks: tuple[bytes, ...] = ()

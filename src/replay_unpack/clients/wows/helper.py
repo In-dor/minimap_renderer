@@ -1,31 +1,46 @@
-#!/usr/bin/python
-# coding=utf-8
-__author__ = "Aleksandr Shyshatsky"
-
-import importlib
 import os
+from functools import lru_cache
 
+from replay_unpack.core.entity import SubscriptionRegistry
 from replay_unpack.core.entity_def.definitions import Definitions
 
+from .battle_controller import BattleController
+
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+VERSIONS_DIR = os.path.join(BASE_DIR, "versions")
 
 
-def get_definitions(version):
-    return Definitions(os.path.join(BASE_DIR, 'versions', version.replace('.', '_')))
+def _normalize_version(version: str) -> str:
+    return str(version).strip().replace(".", "_")
 
 
-def get_controller(version):
-    """
-    Get real controller class by game version.
-    """
-    try:
-        module = importlib.import_module('.versions.%s' % version, package=__package__)
-    except ModuleNotFoundError:
-        raise RuntimeError("version %s is not supported currently" % version)
+def _version_dir(version: str) -> str:
+    return os.path.join(VERSIONS_DIR, _normalize_version(version))
 
-    try:
-        conrtoller = module.BattleController()
-    except AttributeError:
-        raise AssertionError("battle controller for version %s "
-                             "should contain BattleController class" % version)
-    return conrtoller
+
+def is_version_supported(version: str) -> bool:
+    vdir = _version_dir(version)
+    return os.path.isdir(vdir) and (
+        os.path.exists(os.path.join(vdir, "manifest.json"))
+        or os.path.exists(os.path.join(vdir, "scripts", "entities.xml"))
+    )
+
+
+@lru_cache(maxsize=64)
+def get_definitions(version: str) -> Definitions:
+    norm = _normalize_version(version)
+    vdir = os.path.join(VERSIONS_DIR, norm)
+    if not is_version_supported(norm):
+        raise RuntimeError(f"version {version} is not supported currently")
+    return Definitions(vdir)
+
+
+def get_controller(
+    version: str,
+    subscriptions: SubscriptionRegistry | None = None,
+) -> BattleController:
+    """Get unified BattleController configured for the given WoWS client version."""
+    norm = _normalize_version(version)
+    if not is_version_supported(norm):
+        raise RuntimeError(f"version {version} is not supported currently")
+    return BattleController(version=norm, subscriptions=subscriptions)

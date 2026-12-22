@@ -1,67 +1,51 @@
-# coding=utf-8
 from io import BytesIO
-from math import ceil, log
-from typing import Iterable
 
 
-class BitReader(object):
-    """
-    Allows us to read bytes object bit-by-bit
-    """
+class BitReader:
+    """Allows reading a byte stream bit-by-bit (MSB-first)."""
+
+    __slots__ = ("_stream", "_bit_buf", "_bits_left", "_read_bits")
 
     def __init__(self, stream):
-        # TODO: leave only one type here
-        if isinstance(stream, bytes):
+        if isinstance(stream, bytes | bytearray | memoryview):
             self._stream = BytesIO(stream)
         else:
             self._stream = stream
 
-        self._bits_cache = []
+        self._bit_buf = 0
+        self._bits_left = 0
         self._read_bits = 0
 
     @staticmethod
-    def bits_required(length) -> int:
-        if length < 1:
+    def bits_required(length: int) -> int:
+        if length <= 1:
             return 0
-        return int(ceil(log(length, 2)))
+        return (length - 1).bit_length()
 
     @property
     def bytes_read(self) -> int:
-        return int(ceil(self._read_bits / 8.0))
+        return (self._read_bits + 7) >> 3
 
     def get_rest(self) -> bytes:
         return self._stream.read()
 
-    def _iter_string_bits(self, string) -> Iterable[bool]:
-        for b in string:
-            for i in reversed(range(8)):
-                yield (b >> i) & 1  # 0b00..[0|1]
-
-    def _get_next_byte(self) -> bytes:
-        next_byte = self._stream.read(1)
-        if next_byte == '':
-            raise Exception('I am empty %s' % self._read_bits)
-        return next_byte
-
-    def _get_next_bit(self):
-        if not self._bits_cache:
-            next_byte = self._get_next_byte()
-            self._bits_cache = list(
-                self._iter_string_bits(next_byte))
-
-        self._read_bits += 1
-        try:
-            return self._bits_cache.pop(0)
-        except IndexError:
-            raise Exception('I am empty %s' % self._read_bits)
-
-    def get(self, nbits) -> int:
+    def get(self, nbits: int) -> int:
         if nbits == 0:
             return 0
 
-        value = 0
-        while nbits > 0:
-            bit = self._get_next_bit()
-            value = (value << 1) | bit  # add bit to number
-            nbits -= 1
+        buf = self._bit_buf
+        left = self._bits_left
+        stream = self._stream
+        while left < nbits:
+            next_byte = stream.read(1)
+            if not next_byte:
+                raise EOFError(f"BitReader out of data after {self._read_bits} bits")
+            buf = (buf << 8) | next_byte[0]
+            left += 8
+
+        shift = left - nbits
+        value = (buf >> shift) & ((1 << nbits) - 1)
+        self._bit_buf = buf & ((1 << shift) - 1)
+        self._bits_left = shift
+        self._read_bits += nbits
         return value

@@ -1,17 +1,18 @@
-# coding=utf-8
-from typing import BinaryIO
+import json
 import logging
 import os
-import json
 import struct
-import zlib
+from typing import BinaryIO
 
 from replay_unpack.clients import wows
 from replay_unpack.replay_reader import (
-    ReplayReader,
-    ReplayInfo,
     REPLAY_SIGNATURE,
+    ReplayInfo,
+    ReplayReader,
+    decompress_replay_data,
 )
+
+_INT_STRUCT = struct.Struct("<i")
 
 
 class DefaultEncoder(json.JSONEncoder):
@@ -35,31 +36,22 @@ class CustomReader(ReplayReader):
         Get open info about replay
         (stored as Json at the beginning of file)
         and closed one
-        (after decrypt & decompress);
-        :rtype: tuple[dict, str]
+        (after decrypt & decompress).
         """
         if self._fp.read(4) != REPLAY_SIGNATURE:
-            raise ValueError(
-                "File %s is not a valid replay" % self._replay_path
-            )
+            raise ValueError(f"File {self._replay_path} is not a valid replay")
 
-        blocks_count = struct.unpack("i", self._fp.read(4))[0]
+        (blocks_count,) = _INT_STRUCT.unpack(self._fp.read(4))
 
-        block_size = struct.unpack("i", self._fp.read(4))[0]
+        (block_size,) = _INT_STRUCT.unpack(self._fp.read(4))
         engine_data = json.loads(self._fp.read(block_size))
 
-        extra_data = []
-        for i in range(blocks_count - 1):
-            block_size = struct.unpack("i", self._fp.read(4))[0]
-            _ = self._fp.read(block_size)
+        extra_blocks: list[bytes] = []
+        for _ in range(max(0, blocks_count - 1)):
+            (block_size,) = _INT_STRUCT.unpack(self._fp.read(4))
+            extra_blocks.append(self._fp.read(block_size))
 
-            # data = json.loads(self._fp.read(block_size))
-            # extra_data.append(data)
-
-        # noinspection PyUnresolvedReferences
-        decrypted_data = zlib.decompress(
-            self._ReplayReader__decrypt_data(self._fp.read())
-        )
+        decrypted_data = decompress_replay_data(self._decrypt_data(self._fp.read()))
 
         if self._dump_binary_data:
             self._save_decrypted_data(decrypted_data)
@@ -67,12 +59,12 @@ class CustomReader(ReplayReader):
         return ReplayInfo(
             game="wows",
             engine_data=engine_data,
-            extra_data=extra_data,
+            extra_data=extra_blocks,
             decrypted_data=decrypted_data,
         )
 
 
-class ReplayParser(object):
+class ReplayParser:
     BASE_PATH = os.path.dirname(__file__)
 
     def __init__(
@@ -81,12 +73,14 @@ class ReplayParser(object):
         strict: bool = False,
         raw_data_output=None,
         logging_level: int = logging.ERROR,
+        hooks=None,
     ):
         self._fp = fp
         self._is_strict_mode = strict
         self._reader = CustomReader(fp)
         self._raw_data_output = raw_data_output
         self._logging_level = logging_level
+        self._hooks = hooks
         self._last_post_battle = None
 
     def get_info(self):
@@ -109,6 +103,7 @@ class ReplayParser(object):
         return dict(
             open=replay.engine_data,
             extra_data=replay.extra_data,
+            extra_blocks=tuple(replay.extra_data),
             hidden=hidden_data,
             post_battle=self._last_post_battle,
             error=error,
@@ -119,7 +114,8 @@ class ReplayParser(object):
             player = wows.ReplayPlayer(
                 replay.engine_data.get("clientVersionFromXml")
                 .replace(" ", "")
-                .split(",")
+                .split(","),
+                hooks=self._hooks,
             )
         else:
             raise NotImplementedError(f"Unsupported replay game: {replay.game}")
@@ -132,7 +128,18 @@ class ReplayParser(object):
             player.play(replay.decrypted_data, self._is_strict_mode)
         finally:
             self._last_post_battle = getattr(player, "post_battle", None)
-        return player.get_info()
+
+        info = player.get_info()
+        if isinstance(info, dict) and "replay_data" in info and replay.extra_data:
+            rd = info["replay_data"]
+            if hasattr(rd, "_replace") and "extra_blocks" in getattr(rd, "_fields", ()):
+                info["replay_data"] = rd._replace(
+                    extra_blocks=tuple(
+                        b if isinstance(b, bytes) else bytes(b)
+                        for b in replay.extra_data
+                    )
+                )
+        return info
 
 
 def main(replay, strict_mode, raw_data_output):
@@ -147,7 +154,6 @@ def main(replay, strict_mode, raw_data_output):
 
     with open("data.dat", "wb") as f:
         pickle.dump(replay_info["hidden"]["replay_data"], f)
-    # print(json.dumps(replay_info, indent=1, cls=DefaultEncoder))
 
 
 if __name__ == "__main__":

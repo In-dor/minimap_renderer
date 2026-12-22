@@ -1,17 +1,18 @@
-#!/usr/bin/python
-# coding=utf-8
 import logging
 from abc import ABC
 from io import BytesIO
 
+from replay_unpack.core.entity import SubscriptionRegistry
+
 from .net_packet import NetPacket
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class PlayerBase:
     def __init__(self, version: list[str]):
-        self._version = tuple([int(i) for i in version])
+        self._version = tuple(int(i) for i in version)
         self._definitions = self._get_definitions(version)
-
         self._mapping = self._get_packets_mapping()
 
     def _get_definitions(self, version):
@@ -21,14 +22,15 @@ class PlayerBase:
         raise NotImplementedError
 
     def _deserialize_packet(self, packet: NetPacket):
-
-        if packet.type in self._mapping:
-            return self._mapping[packet.type](packet.raw_data)
-        logging.info(
-            "unknown packet %s %s",
-            hex(packet.type),
-            str(packet.raw_data.read().hex()),
-        )
+        packet_cls = self._mapping.get(packet.type)
+        if packet_cls is not None:
+            return packet_cls(packet.raw_data)
+        if _LOGGER.isEnabledFor(logging.INFO):
+            _LOGGER.info(
+                "unknown packet %s %s",
+                hex(packet.type),
+                packet.raw_data.read().hex(),
+            )
         return None
 
     def _process_packet(self, packet, t: float):
@@ -36,30 +38,48 @@ class PlayerBase:
 
     def play(self, replay_data, strict_mode=False):
         io = BytesIO(replay_data)
-        while io.tell() != len(replay_data):
-            packet = NetPacket(io)
+        data_len = len(replay_data)
+        while io.tell() < data_len:
+            packet = None
             try:
-                self._process_packet(
-                    self._deserialize_packet(packet), packet.time
-                )
+                packet = NetPacket(io)
+                deserialized = self._deserialize_packet(packet)
+                if deserialized is not None:
+                    self._process_packet(deserialized, packet.time)
             except Exception:
-                logging.exception(
-                    "Problem with packet %s:%s:%s",
-                    packet.time,
-                    packet.type,
-                    self._mapping.get(packet.type),
-                )
+                if packet is not None:
+                    logging.exception(
+                        "Problem with packet %s:%s:%s",
+                        packet.time,
+                        packet.type,
+                        self._mapping.get(packet.type),
+                    )
+                else:
+                    logging.exception(
+                        "Problem reading NetPacket at offset %s/%s",
+                        io.tell(),
+                        data_len,
+                    )
                 if strict_mode:
                     raise
+                if packet is None:
+                    # Stream truncated mid-header or mid-payload; stop cleanly
+                    # so already-parsed frames remain intact.
+                    break
 
 
 class ControlledPlayerBase(PlayerBase, ABC):
-    def __init__(self, version: str):
-        from replay_unpack.core.entity import Entity
-        Entity.clear_subscriptions()
+    def __init__(self, version, hooks=None):
+        self._subscriptions = SubscriptionRegistry()
         self._battle_controller = self._get_controller(version)
+        if hooks is not None:
+            self._subscriptions.apply_hooks(hooks)
 
-        super(ControlledPlayerBase, self).__init__(version)
+        super().__init__(version)
+
+    @property
+    def subscriptions(self) -> SubscriptionRegistry:
+        return self._subscriptions
 
     def _get_controller(self, version):
         raise NotImplementedError

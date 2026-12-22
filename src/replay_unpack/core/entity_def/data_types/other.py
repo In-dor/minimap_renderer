@@ -1,26 +1,37 @@
-# coding=utf-8
-import logging
 from collections import OrderedDict
+from collections.abc import Iterable
 from io import BytesIO
-from struct import unpack
-from typing import Iterable, Dict
 
 from lxml import etree
 
 from .base import DataType
 from .constants import INFINITY
 from .nested_types import PyFixedDict, PyFixedList
-from .numeric import UInt8
+
+
+def _read_bw_varlen(stream: BytesIO) -> int:
+    """Read BigWorld variable length prefix (1 byte, or 0xFF + 24-bit LE uint)."""
+    first = stream.read(1)
+    if not first:
+        raise EOFError("Unexpected EOF reading BigWorld length header")
+    size = first[0]
+    if size == 0xFF:
+        ext = stream.read(3)
+        if len(ext) < 3:
+            raise EOFError("Unexpected EOF reading 24-bit BigWorld length header")
+        size = int.from_bytes(ext, "little")
+    return size
 
 
 class _DataType(DataType):
-
     def _get_value_from_stream(self, stream: BytesIO, header_size):
         raise NotImplementedError
 
     def _get_default_value_from_section(self, section: etree.ElementBase):
-        raise RuntimeError("_get_default_value_from_section for "
-                           "%s is not defined, value: %s" % (self.__class__.__name__, section))
+        raise RuntimeError(
+            f"_get_default_value_from_section for {self.__class__.__name__} "
+            f"is not defined, value: {section}"
+        )
 
 
 class Blob(_DataType):
@@ -28,20 +39,12 @@ class Blob(_DataType):
     BLOB
     — Size (bytes): N+k
     Binary data. Similar to a string, but can contain NULL characters.
-    Stored in base-64 encoding when in XML, e.g., in the XML database.
-    N is the number of bytes in the blob, and k=4.
     """
+
     _DATA_SIZE = INFINITY
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
-        size, = unpack('B', stream.read(1))
-        # hack for arenaStateReceived
-        if size == 0xff:
-            size, = unpack('H', stream.read(2))
-            # some dummy shit
-            unpack('B', stream.read(1))
-
-            return stream.read(size)
+        size = _read_bw_varlen(stream)
         return stream.read(size)
 
 
@@ -53,24 +56,16 @@ class String(_DataType):
     """
 
     _DATA_SIZE = INFINITY
-    DEFAULT_VALUE = ''
+    DEFAULT_VALUE = ""
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
-        size, = unpack('B', stream.read(1))
-        # hack for arenaStateReceived
-        if size == 0xff:
-            size, = unpack('H', stream.read(2))
-            # some dummy shit
-            unpack('B', stream.read(1))
-
-            _str = stream.read(size)
-        else:
-            _str = stream.read(size)
+        size = _read_bw_varlen(stream)
+        raw = stream.read(size)
         try:
-            return _str.decode('utf-8')
+            return raw.decode("utf-8")
         except UnicodeDecodeError:
-            # probably this is a pickle string or smtg like that
-            return _str
+            # probably this is a pickle string or something like that
+            return raw
 
     def _get_default_value_from_section(self, section: etree.ElementBase):
         assert isinstance(section.text, str)
@@ -79,57 +74,51 @@ class String(_DataType):
 
 class Python(_DataType):
     """
-    BLOB
-    — Size (bytes): N+k
-    Binary data. Similar to a string, but can contain NULL characters.
-    Stored in base-64 encoding when in XML, e.g., in the XML database.
-    N is the number of bytes in the blob, and k=4.
+    PYTHON (serialized binary blob).
     """
 
     _DATA_SIZE = INFINITY
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
-        size, = unpack('B', stream.read(1))
+        size = _read_bw_varlen(stream)
         return stream.read(size)
 
 
 class FixedDict(_DataType):
-
-    def __init__(self, attributes: Dict[str, DataType], allow_none=False, header_size=1):
+    def __init__(self, attributes: dict[str, DataType], allow_none=False, header_size=1):
         self.allow_none = allow_none
         self.attributes = attributes  # type: OrderedDict
-        super(FixedDict, self).__init__(header_size=header_size)
+        self._attr_keys = tuple(attributes.keys())
+        self._attr_values = tuple(attributes.values())
+        self._attr_items = tuple(attributes.items())
+        super().__init__(header_size=header_size)
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
-        stream_pos = stream.tell()
-
-        # bada-boom, empty dict :)
-        # check if this works with non-null dict
         if self.allow_none:
+            stream_pos = stream.tell()
             flag = stream.read(1)
-            # stream.seek(stream_pos)
-            if flag == b'\x00':
+            if flag == b"\x00":
                 return None
-            elif flag == b'\x01':
-                # not empty dict
+            elif flag == b"\x01":
                 pass
             else:
                 stream.seek(stream_pos)
 
-        kw = PyFixedDict(self.attributes)
-        for key, _type in self.attributes.items():
+        kw = PyFixedDict(
+            self.attributes, keys=self._attr_keys, values=self._attr_values
+        )
+        for key, _type in self._attr_items:
             kw[key] = _type.create_from_stream(stream, header_size=header_size)
         return kw
 
     @classmethod
     def from_section(cls, alias, section: etree.ElementBase, header_size=1):
         attributes = OrderedDict()
-        props: Iterable[etree.ElementBase] = section.find('Properties')
+        props: Iterable[etree.ElementBase] = section.find("Properties")
         for prop in props:
-            attributes[prop.tag] = alias.get_data_type_from_section(
-                prop.find('Type'))
-        none_section = section.find('AllowNone')
-        allow_none = none_section is not None and none_section.text.strip() == 'true'
+            attributes[prop.tag] = alias.get_data_type_from_section(prop.find("Type"))
+        none_section = section.find("AllowNone")
+        allow_none = none_section is not None and none_section.text.strip() == "true"
         return cls(attributes, allow_none)
 
     def get_size_in_bytes(self):
@@ -137,50 +126,60 @@ class FixedDict(_DataType):
             return INFINITY
 
         size = 0
-        for attr, value in self.attributes.items():
+        for value in self._attr_values:
             size += value.get_size_in_bytes()
         return size
 
     def __repr__(self):
-        return "<FixedDict> {}".format({
-            k: v for (k, v) in self.attributes.items()
-        })
+        return f"<FixedDict> {dict(self._attr_items)}"
 
 
 class Array(_DataType):
-
-    def __init__(self, _type: DataType, array_size=None, allow_none=False, header_size=1):
+    def __init__(
+        self, _type: DataType, array_size=None, allow_none=False, header_size=1
+    ):
         self.allow_none = allow_none
         self.array_size = array_size
         self.type = _type
-        super(Array, self).__init__(header_size=header_size)
+        super().__init__(header_size=header_size)
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
+        if self.allow_none and self.array_size is not None:
+            stream_pos = stream.tell()
+            flag = stream.read(1)
+            if flag == b"\x00":
+                return None
+            elif flag != b"\x01":
+                stream.seek(stream_pos)
+
         result = PyFixedList(self.type)
 
         size = self.array_size
-        if self.array_size is None:
-            size = UInt8(header_size=header_size). \
-                create_from_stream(stream, header_size=header_size)
+        if size is None:
+            size = _read_bw_varlen(stream)
 
+        elem_type = self.type
         for _ in range(size):
-            result.append(self.type.create_from_stream(stream, header_size=header_size))
+            result.append(elem_type.create_from_stream(stream, header_size=header_size))
         return result
 
     @classmethod
     def from_section(cls, alias, section: etree.ElementBase, header_size):
-        child_type = alias.get_data_type_from_section(
-            section.find('of'))
-        none_section = section.find('AllowNone')
-        allow_none = none_section is not None and none_section.text.strip() == 'true'
-        size_section = section.find('size')
+        child_type = alias.get_data_type_from_section(section.find("of"))
+        none_section = section.find("AllowNone")
+        allow_none = none_section is not None and none_section.text.strip() == "true"
+        size_section = section.find("size")
         if size_section is not None:
             array_size = int(size_section.text.strip())
         else:
             array_size = None
-        return cls(child_type, array_size=array_size, allow_none=allow_none, header_size=1)
+        return cls(
+            child_type, array_size=array_size, allow_none=allow_none, header_size=1
+        )
 
     def get_size_in_bytes(self):
+        if self.allow_none:
+            return INFINITY
         if self.array_size is not None:
             return self.type.get_size_in_bytes() * self.array_size
         return INFINITY
@@ -193,15 +192,14 @@ class Array(_DataType):
             <item> 1.0 </item>
         </Default>
         """
-        defaults = []
-        for it in section.findall('item'):
-            defaults.append(self.type.get_default_value(it))
-        return defaults
+        return [
+            self.type.get_default_value(it) for it in section.findall("item")
+        ]
 
     def __repr__(self):
         if self.array_size is not None:
-            return "<Array> {}".format([self.type] * self.array_size)
-        return "<Array> [{}, ...]".format(self.type)
+            return f"<Array> {[self.type] * self.array_size}"
+        return f"<Array> [{self.type}, ...]"
 
 
 class UserType(_DataType):
@@ -211,7 +209,7 @@ class UserType(_DataType):
         if _type is None:
             _type = Blob()
         self.type = _type
-        super(UserType, self).__init__(header_size=header_size)
+        super().__init__(header_size=header_size)
 
     def _get_value_from_stream(self, stream: BytesIO, header_size: int):
         # even if type is set as non-blob
@@ -223,7 +221,7 @@ class UserType(_DataType):
 
     @classmethod
     def from_section(cls, alias, section: etree.ElementBase, header_size):
-        type_section = section.find('Type')
+        type_section = section.find("Type")
         if type_section is None:
             child_type = Blob()
         else:
@@ -231,7 +229,7 @@ class UserType(_DataType):
         return cls(child_type, header_size=1)
 
     def __repr__(self):
-        return "<UserType> {}".format(self.type)
+        return f"<UserType> {self.type}"
 
 
 class Mailbox(_DataType):
@@ -241,4 +239,4 @@ class Mailbox(_DataType):
         pass
 
     def __repr__(self):
-        return "<Mailbox>".format()
+        return "<Mailbox>"
