@@ -20,6 +20,13 @@ class ProtocolProfile:
     ship_cfg_nested_mod: bool   # >=15.10.0: nested available-slots array in modernizations
     player_map_rev: str         # "0_11_6" | "0_11_11" | "15_9_0" | "15_10_0"
     has_max_health_prop: bool   # >=0.11.8: Vehicle.maxHealth property exists
+    has_pinger_launch_pos: bool = True    # >=0.11.9: Avatar.receivePingerLaunchPosition
+    has_depth_charges_packs: bool = True  # >=12.2.0: Avatar.receiveDepthChargesPacks
+    has_minefield_add: bool = True        # >=12.10.0: Avatar.addMinefield
+    has_consumable_paused: bool = False   # >=14.4.0: Vehicle.onConsumablePaused
+    has_missiles: bool = False            # >=14.10.0: Avatar.receiveMissile + pvs.missiles
+    has_visibility_time: bool = False      # >=15.2.0: Vehicle.visibilityTime
+    has_unique_trigger_args: bool = False  # >=15.6.0: uniqueTriggerActivated carries uniqueSkillId
 
 
 def parse_version_tuple(version: VersionLike) -> tuple[int, ...]:
@@ -84,4 +91,11 @@ def get_protocol_profile(version: VersionLike) -> ProtocolProfile:
         ship_cfg_nested_mod=v3 >= (15, 10, 0),
         player_map_rev=player_map_rev,
         has_max_health_prop=v3 >= (0, 11, 8),
+        has_pinger_launch_pos=v3 >= (0, 11, 9),
+        has_depth_charges_packs=v3 >= (12, 2, 0),
+        has_minefield_add=v3 >= (12, 10, 0),
+        has_consumable_paused=v3 >= (14, 4, 0),
+        has_missiles=v3 >= (14, 10, 0),
+        has_visibility_time=v3 >= (15, 2, 0),
+        has_unique_trigger_args=v3 >= (15, 6, 0),
     )

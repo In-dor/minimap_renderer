@@ -1,4 +1,12 @@
-from typing import NamedTuple
+from typing import Any, NamedTuple
+
+
+class ParseConfig(NamedTuple):
+    """Feature flags controlling optional protocol extraction layers."""
+
+    enable_a_mechanics: bool = True
+    enable_b_mechanics: bool = False
+    enable_shell_info: bool = False
 
 
 class Units(NamedTuple):
@@ -77,6 +85,12 @@ class Vehicle(NamedTuple):
     regenerated_health: float = 0.0
     regen_crew_hp_limit: float = 0.0
     regeneration_health: float = 0.0
+    buoyancy_state: int = 0
+    is_rage_mode: bool = False
+    oil_leak_state: int = 0
+    fire_penalty_end: float = 0.0
+    battery_energy: float = -1.0
+    shield_hp: int = -1
 
     def __lt__(self, other):
         if isinstance(other, self.__class__):
@@ -222,6 +236,138 @@ class BattleResult(NamedTuple):
     victory_type: int
 
 
+class SonarPing(NamedTuple):
+    """Submarine sonar ping wave or launch position (A2)."""
+
+    owner_id: int
+    x: float
+    y: float
+    yaw: float
+    width: float = 0.0
+    speed: float = 0.0
+    distance: float = 0.0
+    shot_id: int = 0
+    is_launch_marker: bool = False
+
+
+class OilLeak(NamedTuple):
+    """Submarine oil leak position ping (A1)."""
+
+    vehicle_id: int
+    x: float
+    y: float
+
+
+class AirDrop(NamedTuple):
+    """Air-dropped ordnance: bomb, rocket, skip_bomb, or depth_charge (A2/A3)."""
+
+    owner_id: int
+    kind: str
+    params_id: int
+    x: float
+    y: float
+    fall_time: float = 0.0
+    squadron_id: int = 0
+
+
+class Missile(NamedTuple):
+    """Guided missile launch / state snapshot (B4, >=14.10.0)."""
+
+    shot_id: int
+    owner_id: int
+    team_id: int
+    params_id: int
+    x: float
+    y: float
+    yaw: float
+    target_x: float = 0.0
+    target_y: float = 0.0
+    state_id: int = 0
+    health: int = 0
+
+
+class Minefield(NamedTuple):
+    """Active naval minefield with deployed mine positions (B4)."""
+
+    field_id: int
+    owner_id: int
+    team_id: int
+    params_id: int
+    x: float
+    y: float
+    start_time: float = 0.0
+    mines: tuple[tuple[float, float], ...] = ()
+
+
+class WeatherSnapshot(NamedTuple):
+    """Global & local weather snapshot (moving storm / squall circles, A6)."""
+
+    main_weather: int = 0
+    global_param: int = 0
+    notification_param: int = 0
+    notification_time: int = 0
+    local_zones: tuple[tuple[str, float, float, float, int], ...] = ()
+
+
+class DropZone(NamedTuple):
+    """Arms Race / Operation buff drop zone (A6)."""
+
+    drop_id: int
+    params_id: int
+    zone_id: int
+    x: float
+    y: float
+    radius: float
+    start_time: int = 0
+    is_contested: bool = False
+    visual_id: int = 0
+
+
+class PullTarget(NamedTuple):
+    """Airship Escort / Convoy pull target dynamic state (A6)."""
+
+    target_id: int
+    progress: float
+    state: int
+    allies_in_zone: int
+    enemies_in_zone: int
+    speed: float
+    defenders_team_id: int = -1
+    path_length: float = 0.0
+
+
+class OwnerTactical(NamedTuple):
+    """Recording player (OWN_CLIENT) real-time concealment, spotting, and alerts (A5/B3/B4)."""
+
+    spotted_ids: tuple[int, ...] = ()
+    vis_ship: float = 0.0
+    vis_plane: float = 0.0
+    vis_smoke: float = 0.0
+    rpf_sector: int = -1
+    priority_target_cnt: int = 0
+    artillery_alert_from: tuple[int, ...] = ()
+    missile_tubes_ready: int = -1
+
+
+class UniqueTrigger(NamedTuple):
+    """Legendary commander unique talent activation (B2)."""
+
+    vehicle_id: int
+    skill_id: str = ""
+    sort_index: int = 0
+
+
+class ShellHitDetail(NamedTuple):
+    """Per-shell hit detail from Avatar.receiveShellInfo (B6)."""
+
+    time: float
+    shell_params_id: int
+    hit_type: int
+    victim_id: int
+    damage: int
+    raw: tuple[Any, ...] = ()
+
+
 class Events(NamedTuple):
     """Match events."""
 
@@ -245,6 +391,18 @@ class Events(NamedTuple):
     evt_chat: list[Message]
     evt_acoustic_torpedo: dict[int, AcousticTorpedo]
     last_frame: bool = False
+    evt_squadron_hp: dict[int, tuple[float, int]] | None = None
+    evt_sonar_pings: tuple[SonarPing, ...] = ()
+    evt_oil_leaks: tuple[OilLeak, ...] = ()
+    evt_air_drops: tuple[AirDrop, ...] = ()
+    evt_missiles: tuple[Missile, ...] = ()
+    evt_minefields: dict[int, Minefield] | None = None
+    evt_weather: WeatherSnapshot | None = None
+    evt_drops: tuple[DropZone, ...] = ()
+    evt_airships: tuple[PullTarget, ...] = ()
+    evt_owner_tactical: OwnerTactical | None = None
+    evt_unique_triggers: tuple[UniqueTrigger, ...] = ()
+    evt_consumable_ends: tuple[tuple[int, int], ...] = ()
 
 
 class ReplayData(NamedTuple):
@@ -263,3 +421,6 @@ class ReplayData(NamedTuple):
     building_info: dict[int, BuildingInfo]
     events: dict[int, Events]
     extra_blocks: tuple[bytes, ...] = ()
+    airship_paths: tuple[tuple[int, tuple[tuple[float, float], ...]], ...] = ()
+    tasks_final: tuple[dict[str, Any], ...] = ()
+    schema_version: int = 2

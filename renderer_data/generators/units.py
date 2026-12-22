@@ -1,21 +1,29 @@
+from __future__ import annotations
+
 import json
 import os
+from pathlib import Path
 
-from renderer_data.gameparams import get_data
-from renderer_data.gameparams.GameParams import GPData
+from renderer_data.gameparams import GameParamsRepository
 from renderer_data.utils import LOGGER
 
 
-def create_units_data():
+def create_units_data(
+    repo: GameParamsRepository | None = None,
+    output_dir: str | os.PathLike[str] | None = None,
+) -> dict[int, str]:
     LOGGER.info("Creating units data...")
-    list_units = get_data("Unit")
+    gp = repo if repo is not None else GameParamsRepository.from_path()
+    out_dir = Path(output_dir) if output_dir is not None else Path.cwd() / "generated"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    dict_units = {}
+    list_units = gp.get_by_type("Unit")
+
+    dict_units: dict[int, str] = {}
 
     for unit in list_units:
         dict_units[unit.id] = unit.name
 
-    with open(
-        os.path.join(os.getcwd(), "generated", "units.json"), "w"
-    ) as f:
+    with open(out_dir / "units.json", "w", encoding="utf-8") as f:
         json.dump(dict_units, f)
+    return dict_units

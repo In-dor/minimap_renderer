@@ -2,11 +2,13 @@ import logging
 from io import BytesIO
 from typing import Any
 
+from renderer.data import ParseConfig
 from replay_unpack.core import Entity
 from replay_unpack.core.network.net_packet import NetPacket
 from replay_unpack.core.network.player import ControlledPlayerBase
 
-from .helper import get_controller, get_definitions
+from .battle_controller import BattleController
+from .helper import get_definitions, is_version_supported
 from .network.packets import (
     PACKETS_MAPPING,
     PACKETS_MAPPING_12_6_0,
@@ -30,11 +32,14 @@ _MAX_QUICK_CMD_BYTES = 64
 
 
 class ReplayPlayer(ControlledPlayerBase):
-    def __init__(self, version, hooks=None):
+    def __init__(self, version, hooks=None, parse_config: ParseConfig | None = None):
         self._current_packet_time: float = 0.0
         self._battle_start_time: float | None = None
         self._quick_commands: list[tuple[float, int, Any]] = []
         self._post_battle: dict[str, Any] | None = None
+        self._parse_config = (
+            parse_config if parse_config is not None else ParseConfig()
+        )
         super().__init__(version, hooks=hooks)
         self._subscriptions.subscribe_method_call(
             "Avatar", "receive_CommonCMD", self._on_common_cmd
@@ -132,10 +137,16 @@ class ReplayPlayer(ControlledPlayerBase):
             return get_definitions("_".join(version[:3]))
 
     def _get_controller(self, version):
-        try:
-            return get_controller("_".join(version[:4]), subscriptions=self._subscriptions)
-        except RuntimeError:
-            return get_controller("_".join(version[:3]), subscriptions=self._subscriptions)
+        for ver_str in ("_".join(version[:4]), "_".join(version[:3])):
+            if is_version_supported(ver_str):
+                return BattleController(
+                    version=ver_str,
+                    subscriptions=self._subscriptions,
+                    parse_config=self._parse_config,
+                )
+        raise RuntimeError(
+            f"version {'_'.join(version[:3])} is not supported currently"
+        )
 
     def _get_packets_mapping(self):
         # Since client 12.6.0, packet indices shifted and 0x22 carries post-battle JSON.

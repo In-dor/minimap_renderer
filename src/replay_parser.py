@@ -74,6 +74,7 @@ class ReplayParser:
         raw_data_output=None,
         logging_level: int = logging.ERROR,
         hooks=None,
+        parse_config=None,
     ):
         self._fp = fp
         self._is_strict_mode = strict
@@ -81,6 +82,7 @@ class ReplayParser:
         self._raw_data_output = raw_data_output
         self._logging_level = logging_level
         self._hooks = hooks
+        self._parse_config = parse_config
         self._last_post_battle = None
 
     def get_info(self):
@@ -116,6 +118,7 @@ class ReplayParser:
                 .replace(" ", "")
                 .split(","),
                 hooks=self._hooks,
+                parse_config=self._parse_config,
             )
         else:
             raise NotImplementedError(f"Unsupported replay game: {replay.game}")
