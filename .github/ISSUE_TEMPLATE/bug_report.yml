@@ -1,0 +1,109 @@
+name: Bug Report
+description: Report a replay parsing, minimap video rendering, or 2.4K battle report issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue on **In-dor/minimap_renderer**!
+        Please make sure you are running the latest version and fill in the environment details below so we can reproduce the problem quickly.
+
+  - type: input
+    id: game-version
+    attributes:
+      label: World of Warships Client Version
+      description: Game version shown in the replay filename or client (e.g., 15.11.0, 14.10.0).
+      placeholder: "15.11.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: server-region
+    attributes:
+      label: Server Region
+      description: Which WoWS server region was the replay recorded on?
+      options:
+        - ASIA
+        - EU
+        - NA
+        - CN
+        - Lesta / RU
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: python-version
+    attributes:
+      label: Python Version
+      description: "Output of `python --version` inside your virtual environment (supported: 3.10–3.13)."
+      placeholder: "3.12.10"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS
+        - Docker / LXC
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Minimap Video Rendering
+        - 2.4K Battle Report Infographic
+        - Dual-Perspective Rendering (--replay-red)
+        - Replay Parsing / Unpacking
+        - CLI / Installation / Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Command Executed
+      description: Paste the full `minimap-renderer` / `wows-minimap` / `python -m render` command and flags you ran.
+      placeholder: 'minimap-renderer --replay "battle.wowsreplay" --fps 60 --speed 15'
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: traceback
+    attributes:
+      label: Error Traceback / Log Output
+      description: Paste the full error message and Python traceback from your terminal.
+      placeholder: "Traceback (most recent call last): ..."
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Briefly describe what you expected to happen and what actually occurred.
+    validations:
+      required: true
+
+  - type: textarea
+    id: replay-attachment
+    attributes:
+      label: Sample `.wowsreplay` File & Screenshots (Optional)
+      description: |
+        If possible, compress the reproducing `.wowsreplay` file into a `.zip` archive and drag-and-drop it here (along with any screenshots of visual issues).
+        Tip: You can use `--anon` if you prefer to anonymize player names in screenshots.
+    validations:
+      required: false

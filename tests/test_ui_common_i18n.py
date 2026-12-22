@@ -286,7 +286,7 @@ def test_cli_compat_shim_and_equidistant_points_types():
 
     parser = cli.build_parser()
     ns = parser.parse_args(["--replay", "sample.wowsreplay"])
-    assert ns.resolution in ((1920, 1080), (1920, 1200))
+    assert ns.resolution == (1920, 1080)
     assert ns.fps == 60
     assert ns.speed == 15
 

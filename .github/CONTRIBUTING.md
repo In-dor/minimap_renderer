@@ -1,92 +1,116 @@
-# Contributing
+# Contributing to Minimap Renderer
 
-When contributing to this repository, please first discuss the change you wish to make via issue,
-email, or any other method with the owners of this repository before making a change. 
+Thank you for your interest in contributing to **Minimap Renderer** ([In-dor/minimap_renderer](https://github.com/In-dor/minimap_renderer))!
+Before opening an issue or pull request, please review our [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Please note we have a code of conduct, please follow it in all your interactions with the project.
+## Local Development Setup
 
-## Pull Request Process
+Minimap Renderer targets **Python 3.10–3.13** on Windows and Linux. Core package sources live under `src/`.
 
-1. Ensure any install or build dependencies are removed before the end of the layer when doing a 
-   build.
-2. Update the README.md with details of changes to the interface, this includes new environment 
-   variables, exposed ports, useful file locations and container parameters.
-3. Increase the version numbers in any examples files and the README.md to the new version that this
-   Pull Request would represent. The versioning scheme we use is [SemVer](http://semver.org/).
-4. You may merge the Pull Request in once you have the sign-off of two other developers, or if you 
-   do not have permission to do that, you may request the second reviewer to merge it for you.
+### Windows
 
-## Code of Conduct
+```bat
+git clone https://github.com/In-dor/minimap_renderer.git
+cd minimap_renderer
+py -3.10 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+```
 
-### Our Pledge
+### Linux
 
-In the interest of fostering an open and welcoming environment, we as
-contributors and maintainers pledge to making participation in our project and
-our community a harassment-free experience for everyone, regardless of age, body
-size, disability, ethnicity, gender identity and expression, level of experience,
-nationality, personal appearance, race, religion, or sexual identity and
-orientation.
+```bash
+git clone https://github.com/In-dor/minimap_renderer.git
+cd minimap_renderer
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+```
 
-### Our Standards
+If you also run offline game-data code generators that read `.mo` files via `polib`, install the optional `codegen` extra as well:
 
-Examples of behavior that contributes to creating a positive environment
-include:
+```bash
+pip install -e ".[dev,codegen]"
+```
 
-* Using welcoming and inclusive language
-* Being respectful of differing viewpoints and experiences
-* Gracefully accepting constructive criticism
-* Focusing on what is best for the community
-* Showing empathy towards other community members
+## Running Tests (Layered Pytest Suite)
 
-Examples of unacceptable behavior by participants include:
+Tests are organized with pytest markers defined in `pyproject.toml`:
 
-* The use of sexualized language or imagery and unwelcome sexual attention or
-advances
-* Trolling, insulting/derogatory comments, and personal or political attacks
-* Public or private harassment
-* Publishing others' private information, such as a physical or electronic
-  address, without explicit permission
-* Other conduct which could reasonably be considered inappropriate in a
-  professional setting
+- **Fast unit & regression tests (default for PR checks)**:
+  ```bash
+  pytest tests -m "not slow" -W error::FutureWarning
+  ```
+- **Slow full-replay E2E regression tests**:
+  ```bash
+  pytest tests -m slow -v
+  ```
+- **Complete test suite**:
+  ```bash
+  pytest tests
+  ```
 
-### Our Responsibilities
+Always use `tmp_path` for generated videos, PNGs, or JSON files in tests so the repository working tree remains clean.
 
-Project maintainers are responsible for clarifying the standards of acceptable
-behavior and are expected to take appropriate and fair corrective action in
-response to any instances of unacceptable behavior.
+## Code Style & Linting
 
-Project maintainers have the right and responsibility to remove, edit, or
-reject comments, commits, code, wiki edits, issues, and other contributions
-that are not aligned to this Code of Conduct, or to ban temporarily or
-permanently any contributor for other behaviors that they deem inappropriate,
-threatening, offensive, or harmful.
+This project uses **Ruff** (configured in `pyproject.toml`, line length `100`, target Python `3.10`, LF line endings via `.gitattributes`):
 
-### Scope
+```bash
+ruff check src tests
+ruff format --check src tests
+```
 
-This Code of Conduct applies both within project spaces and in public spaces
-when an individual is representing the project or its community. Examples of
-representing a project or community include using an official project e-mail
-address, posting via an official social media account, or acting as an appointed
-representative at an online or offline event. Representation of a project may be
-further defined and clarified by project maintainers.
+Please keep pull requests focused, avoid committing binary caches or temporary outputs, and update both `README.md` and `README_EN.md` when changing user-facing CLI options or capabilities.
 
-### Enforcement
+## Adapting a New World of Warships Client Version
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported by contacting the project team at applicatnccnt@gmail.com. All
-complaints will be reviewed and investigated and will result in a response that
-is deemed necessary and appropriate to the circumstances. The project team is
-obligated to maintain confidentiality with regard to the reporter of an incident.
-Further details of specific enforcement policies may be posted separately.
+The repository includes an automated, zero-pollution update pipeline (`tools/update_game_data.py`) and protocol health verifier (`tools/protocol_health.py`). The WoWS installation directory is accessed **read-only**; all extraction happens inside a temporary directory.
 
-Project maintainers who do not follow or enforce the Code of Conduct in good
-faith may face temporary or permanent repercussions as determined by other
-members of the project's leadership.
+### 1. Extract & Generate Version Data
 
-### Attribution
+Run a dry run first to inspect the steps, then execute the update against your local WoWS install:
 
-This Code of Conduct is adapted from the [Contributor Covenant][homepage], version 1.4,
-available at [http://contributor-covenant.org/version/1/4][version]
+```bash
+# Preview steps without modifying the repository
+python tools/update_game_data.py --wows-path "D:\Games\World_of_Warships" --version 15.12.0 --dry-run
 
-[homepage]: http://contributor-covenant.org
-[version]: http://contributor-covenant.org/version/1/4/
+# Perform extraction, defs_store ingestion, GameParams generation, S3 delta compression,
+# four-language offline i18n catalog updates, and automatic health checks
+python tools/update_game_data.py \
+  --wows-path "D:\Games\World_of_Warships" \
+  --version 15.12.0 \
+  --locales en,zh_cn,ja,ko \
+  --replay replays/1512_sample.wowsreplay
+```
+
+If `resources/GameParams.data` is already up to date locally, pass `--skip-extract` to regenerate JSON datasets and S3 deltas without re-running `wowsunpack.exe`.
+
+### 2. Verify Protocol & Asset Health
+
+`tools/update_game_data.py` automatically runs `tools/protocol_health.py`, and you can also invoke any check directly:
+
+```bash
+# 1. Compare entity_defs schemas between consecutive versions (flags CRITICAL signature changes)
+python tools/protocol_health.py diff 15_11_0 15_12_0
+
+# 2. Audit GameParams consumable mappings, icons, crews, and spaces manifest
+python tools/protocol_health.py audit --version 15_12_0
+
+# 3. Strict replay parse, protocol drift, and ShipBuilder URL smoke test
+python tools/protocol_health.py smoke --replay "replays/*.wowsreplay"
+
+# Or run all checks in one command
+python tools/protocol_health.py all --old-ver 15_11_0 --new-ver 15_12_0 --version 15_12_0 --replay replays/1512_sample.wowsreplay
+```
+
+If `diff` reports breaking method/property changes in `Vehicle`, `Avatar`, or `BattleLogic`, update `src/replay_unpack/clients/wows/protocol_profiles.py` and `battle_controller.py`, then re-run `protocol_health.py` and `pytest tests -m "not slow" -W error::FutureWarning`.
+
+## Pull Request Checklist
+
+1. Code passes `pytest tests -m "not slow" -W error::FutureWarning` and `ruff check src tests`.
+2. New features and bug fixes include unit tests under `tests/`.
+3. User-facing CLI or behavior changes are documented in both `README.md` and `README_EN.md`.
+4. Only intended source/test/doc files are committed (no unpacked `resources/`, `generated/`, `.mp4`, or `.dat` artifacts).
