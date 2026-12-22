@@ -65,6 +65,7 @@ namespaces = true
 "*" = ["*"]
 
 [tool.pytest.ini_options]
+pythonpath = [".", "src"]
 testpaths = ["tests"]
 markers = [
     "unit: fast pure-memory unit tests (no replay I/O or ffmpeg)",

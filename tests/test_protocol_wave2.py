@@ -50,8 +50,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REPLAY_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "replays"))
 
 
-def _locate_local_resource(filename: str) -> Path:
-    """Resolve resources/<filename> in repo root or parent main worktree."""
+def _locate_local_resource(filename: str) -> Path | None:
+    """Resolve optional local resources/<filename> in repo root or parent main worktree."""
     direct = REPO_ROOT / "resources" / filename
     if direct.is_file():
         return direct
@@ -69,7 +69,7 @@ def _locate_local_resource(filename: str) -> Path:
             return candidate
     except Exception:
         pass
-    raise FileNotFoundError(f"Required local resource not found: {filename}")
+    return None
 
 
 def _parse_replay(name: str, cfg: ParseConfig | None = None):
@@ -325,11 +325,12 @@ def test_protocol_health_diff_audit_and_smoke():
     )
     assert protocol_health.main(["diff", "15_5_0", "15_6_0"]) == 1
 
-    # 3. audit with local GameParams.data passes with 0 ERROR/CRITICAL
+    # 3. audit passes with 0 ERROR/CRITICAL (uses local GameParams.data when present)
     gp_path = _locate_local_resource("GameParams.data")
     rep_audit = protocol_health.run_audit(gameparams_path=gp_path)
     assert not rep_audit.has_critical_or_error
-    assert rep_audit.metrics["crews_count"] >= 600
+    if gp_path is not None:
+        assert rep_audit.metrics["crews_count"] >= 600
     assert rep_audit.metrics["spaces_manifest_count"] >= 50
 
     # 4. smoke on 1511, 1590, 126 passes cleanly
@@ -347,6 +348,8 @@ def test_protocol_health_diff_audit_and_smoke():
 def test_gameparams_repository_and_all_generators_into_tmp_path(tmp_path):
     gp_path = _locate_local_resource("GameParams.data")
     mo_path = _locate_local_resource("global.mo")
+    if gp_path is None or mo_path is None:
+        pytest.skip("Optional unpacked resources/GameParams.data or global.mo not present in CI")
 
     clear_cache()
     t0 = time.perf_counter()
