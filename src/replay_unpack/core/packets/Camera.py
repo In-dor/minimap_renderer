@@ -21,5 +21,5 @@ class Camera(PrettyPrintObjectMixin):
             self.fov, = struct.unpack('f', stream.read(4))
             self.position = Vector3(stream)
             self.direction = Vector3(stream)
-        except:
+        except Exception:
             pass

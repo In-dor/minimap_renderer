@@ -56,7 +56,6 @@ def generate_holder(
     """
     dict_player_holder: dict[int, Image.Image] = {}
     scale = resman.render_scale
-    text_offset = round(16 * scale)
     base_hw = round(100 * scale)
     hh = round(100 * scale)
     stroke_w = max(1, round(1.5 * scale))
@@ -77,7 +76,6 @@ def generate_holder(
         )
         bbox = font.getbbox(ship_name)
         text_w = bbox[2] - bbox[0]
-        text_h = bbox[3] - bbox[1]
         hw = max(base_hw, text_w + stroke_w * 4 + round(10 * scale))
         holder: Image.Image = Image.new("RGBA", (hw, hh))
         holder_draw: ImageDraw.ImageDraw = ImageDraw.Draw(holder)

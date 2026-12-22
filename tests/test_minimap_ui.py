@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from PIL import Image, ImageColor, ImageDraw
+from PIL import Image, ImageColor
 
 from renderer.conman import ConsumableManager
 from renderer.data import (
@@ -192,9 +192,15 @@ def test_resman_unicode_font_selection_deterministic():
     assert resman.load_font_with_text("gg", 12) is resman.load_default_font(12)
     assert resman.load_font_with_text("F", 12) is resman.load_default_font(12)
     assert resman.load_font_with_text("русский язык", 12) is resman.load_default_font(12)
-    assert resman.load_font_with_text("望帯宮祝", 12) is resman.load_font("warhelios_bold_zh.ttf", size=12)
-    assert resman.load_font_with_text("藤シア進", 12) is resman.load_font("warhelios_bold_jp.ttf", size=12)
-    assert resman.load_font_with_text("다만. 모든", 12) is resman.load_font("warhelios_bold_ko.ttf", size=12)
+    assert resman.load_font_with_text("望帯宮祝", 12) is resman.load_font(
+        "warhelios_bold_zh.ttf", size=12
+    )
+    assert resman.load_font_with_text("藤シア進", 12) is resman.load_font(
+        "warhelios_bold_jp.ttf", size=12
+    )
+    assert resman.load_font_with_text("다만. 모든", 12) is resman.load_font(
+        "warhelios_bold_ko.ttf", size=12
+    )
 
 
 def test_encoder_params_quality_8_targets_crf_cq_20():
@@ -267,7 +273,16 @@ def test_shot_team_tracers_with_secondary_and_ap_sap_colors():
         events={
             0: _make_events(
                 evt_vehicle={1001: _make_vehicle()},
-                evt_shot=[Shot(owner_id=1001, params_id=sec_pid, origin=(-100, -100), destination=(100, 100), shot_id=99, t_time=3)],
+                evt_shot=[
+                    Shot(
+                        owner_id=1001,
+                        params_id=sec_pid,
+                        origin=(-100, -100),
+                        destination=(100, 100),
+                        shot_id=99,
+                        t_time=3,
+                    )
+                ],
             )
         },
     )
@@ -284,8 +299,12 @@ def test_frag_missing_icon_fallback_cjk_and_height_limit():
     resman = ResourceManager("15_9_0")
     ships = resman.load_json("ships.json")
     spid = next(k for k in ships if isinstance(k, int))
-    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=0, name="测试舰长", realm="ASIA")
-    p2 = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=1, name="敵プレイヤー", realm="ASIA")
+    p1 = _make_player(
+        pid=1, ship_id=1001, ship_params_id=spid, relation=0, name="测试舰长", realm="ASIA"
+    )
+    p2 = _make_player(
+        pid=2, ship_id=1002, ship_params_id=spid, relation=1, name="敵プレイヤー", realm="ASIA"
+    )
     frags = [Frag(killed_id=1002, fragger_id=1001, death_type=27) for _ in range(12)]
     rd = ReplayData(
         game_arena_id=1,
@@ -415,11 +434,27 @@ def test_smoke_dashed_contour_and_torpedo_acoustic_ring():
             0: _make_events(
                 evt_smoke={1: Smoke(entity_id=1, radius=15.0, points=[(0, 0), (10, 0)])},
                 evt_torpedo={
-                    10: Torpedo(owner_id=1001, params_id=1, origin=(-80, 0), yaw=0.0, speed_bw=1.0, shot_id=10),
-                    20: Torpedo(owner_id=1001, params_id=1, origin=(80, 0), yaw=0.0, speed_bw=1.0, shot_id=20),
+                    10: Torpedo(
+                        owner_id=1001,
+                        params_id=1,
+                        origin=(-80, 0),
+                        yaw=0.0,
+                        speed_bw=1.0,
+                        shot_id=10,
+                    ),
+                    20: Torpedo(
+                        owner_id=1001,
+                        params_id=1,
+                        origin=(80, 0),
+                        yaw=0.0,
+                        speed_bw=1.0,
+                        shot_id=20,
+                    ),
                 },
                 evt_acoustic_torpedo={
-                    20: AcousticTorpedo(owner_id=1001, shot_id=20, x=80, y=0, yaw=0.0, yaw_speed=0.1)
+                    20: AcousticTorpedo(
+                        owner_id=1001, shot_id=20, x=80, y=0, yaw=0.0, yaw_speed=0.1
+                    )
                 },
             )
         },
@@ -438,8 +473,8 @@ def test_smoke_dashed_contour_and_torpedo_acoustic_ring():
     LayerTorpedoBase(renderer).draw(0, torp_canvas)
     nx, ny = renderer.get_scaled((-80, 0))
     ax, ay = renderer.get_scaled((80, 0))
-    normal_patch = np.array(torp_canvas)[ny - 10 : ny + 11, nx - 10 : nx + 11]
-    acoustic_patch = np.array(torp_canvas)[ay - 10 : ay + 11, ax - 10 : ax + 11]
+    normal_patch = np.array(torp_canvas)[ny - 10:ny + 11, nx - 10:nx + 11]
+    acoustic_patch = np.array(torp_canvas)[ay - 10:ay + 11, ax - 10:ax + 11]
     assert np.count_nonzero(acoustic_patch[:, :, 3]) > np.count_nonzero(normal_patch[:, :, 3])
 
 
@@ -552,8 +587,8 @@ def test_timer_score_fleet_bar_chat_and_capture_isolation():
     LayerCaptureBase(renderer).draw(65, cap_img)
     cx0, cy0 = renderer.get_scaled((-100, 0))
     cx1, cy1 = renderer.get_scaled((100, 0))
-    patch_a = np.array(cap_img)[cy0 - 12 : cy0 + 12, cx0 - 12 : cx0 + 12]
-    patch_b = np.array(cap_img)[cy1 - 12 : cy1 + 12, cx1 - 12 : cx1 + 12]
+    patch_a = np.array(cap_img)[cy0 - 12:cy0 + 12, cx0 - 12:cx0 + 12]
+    patch_b = np.array(cap_img)[cy1 - 12:cy1 + 12, cx1 - 12:cx1 + 12]
     assert np.any(patch_a != patch_b)
 
 
@@ -701,7 +736,7 @@ def test_ship_edge_labels_remain_upright_and_flip_above_bottom_border():
     assert all(key[4] == 0 for key in ship_layer._holder_cache.keys())
     _, by = renderer.get_scaled((0, -780))
     # Pixels above the bottom-border ship must contain the flipped upright label/HP bar
-    upper_strip = np.array(canvas)[max(0, by - 65) : max(1, by - 14), :, 3]
+    upper_strip = np.array(canvas)[max(0, by - 65):max(1, by - 14), :, 3]
     assert np.count_nonzero(upper_strip) > 0
 
 
@@ -770,7 +805,13 @@ def test_ward_prefers_ward_radius_handles_unknown_vehicle_and_clamps_size():
                     # Unknown vehicle_id with missing radius=0 -> fallback 60.0 BW
                     2: Ward(plane_id=2, vehicle_id=888888, position=(120, 0), radius=0, relation=1),
                     # Tiny positive radius -> must clamp w >= 2 (no size=(0,0) crash)
-                    3: Ward(plane_id=3, vehicle_id=999999, position=(-120, 0), radius=0.001, relation=0),
+                    3: Ward(
+                        plane_id=3,
+                        vehicle_id=999999,
+                        position=(-120, 0),
+                        radius=0.001,
+                        relation=0,
+                    ),
                 }
             )
         },
@@ -889,7 +930,7 @@ def test_building_visibility_filters_and_missing_icon_fallback():
     vx, vy = renderer.get_scaled((0, 0))
     assert canvas.getpixel((hx, hy))[3] == 0
     assert canvas.getpixel((ix, iy))[3] == 0
-    assert np.count_nonzero(np.array(canvas)[vy - 12 : vy + 13, vx - 12 : vx + 13, 3]) > 0
+    assert np.count_nonzero(np.array(canvas)[vy - 12:vy + 13, vx - 12:vx + 13, 3]) > 0
 
 
 def test_ribbon_versioned_ids_fallbacks_and_max_y_cap():
@@ -964,7 +1005,7 @@ def test_frag_building_anon_tk_weapon_hash_and_dirty_cache():
             1: _make_events(evt_frag=[]),
             2: _make_events(
                 evt_frag=[
-                    # Same killer & target as frag #2, different weapon (death_type=6 burn vs 3 torp)
+                    # Same killer & target as frag #2, different weapon (6 burn vs 3 torp)
                     Frag(killed_id=1002, fragger_id=1001, death_type=6),
                 ]
             ),
