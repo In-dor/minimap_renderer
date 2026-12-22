@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ttf binary
+*.gz binary
+*.wowsreplay binary
+*.mo binary
+*.exe binary
+*.gif binary
+*.jpg binary
+*.webp binary
+*.dat binary
+*.data binary
