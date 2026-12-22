@@ -155,7 +155,11 @@ def render_tactical_minimap_card(
                 continue
 
         cp_idx = cp.get("index", idx_cp)
-        lbl = chr(65 + cp_idx) if 0 <= cp_idx < 26 else str(cp_idx + 1)
+        lbl = (
+            chr(65 + cp_idx)
+            if 0 <= cp_idx < 26
+            else (chr(65 + idx_cp) if 0 <= idx_cp < 26 else str(idx_cp + 1))
+        )
         lw = ui_common.text_width(lbl, f_cap)
         cdraw.text((cx - lw / 2, cy - 9), lbl, fill=(*c_col, 235), font=f_cap)
     map_canvas = Image.alpha_composite(map_canvas, cap_overlay)
@@ -352,40 +356,46 @@ def render_tactical_minimap_card(
 
     # 7. Dynamic flowing bottom legend strip (prevents multilingual overlap)
     leg_y = card_y + header_h + top_ruler_pad + map_size + 12
-    f_leg = assets.font(13)
     draw = ImageDraw.Draw(base_img)
-    lx = card_x + 22
-    gap = 18
+    lx = card_x + 20
+    max_lx = card_x + card_w - 18
+    gap = 16
 
     lbl_owner = i18n.t("report.legend_owner", lang)
+    f_l1 = assets.font(13, lbl_owner)
     draw.line([(lx, leg_y + 9), (lx + 14, leg_y + 9)], fill=(56, 189, 248), width=3)
     draw.line([(lx + 14, leg_y + 9), (lx + 28, leg_y + 9)], fill=(255, 211, 42), width=3)
-    draw.text((lx + 34, leg_y + 1), lbl_owner, fill=(215, 232, 248), font=f_leg)
-    lx += 34 + ui_common.text_width(lbl_owner, f_leg) + gap
+    draw.text((lx + 34, leg_y + 1), lbl_owner, fill=(215, 232, 248), font=f_l1)
+    lx += 34 + ui_common.text_width(lbl_owner, f_l1) + gap
 
     lbl_ally = i18n.t("report.legend_ally", lang)
-    draw.line([(lx, leg_y + 9), (lx + 22, leg_y + 9)], fill=(46, 213, 115, 180), width=2)
-    draw.text((lx + 28, leg_y + 1), lbl_ally, fill=(160, 180, 200), font=f_leg)
-    lx += 28 + ui_common.text_width(lbl_ally, f_leg) + gap
+    f_l2 = assets.font(13, lbl_ally)
+    draw.line([(lx, leg_y + 9), (lx + 20, leg_y + 9)], fill=(46, 213, 115, 180), width=2)
+    draw.text((lx + 26, leg_y + 1), lbl_ally, fill=(160, 180, 200), font=f_l2)
+    lx += 26 + ui_common.text_width(lbl_ally, f_l2) + gap
 
     lbl_enemy = i18n.t("report.legend_enemy", lang)
-    draw.line([(lx, leg_y + 9), (lx + 22, leg_y + 9)], fill=(255, 71, 87, 180), width=2)
-    draw.text((lx + 28, leg_y + 1), lbl_enemy, fill=(160, 180, 200), font=f_leg)
-    lx += 28 + ui_common.text_width(lbl_enemy, f_leg) + gap
+    f_l3 = assets.font(13, lbl_enemy)
+    draw.line([(lx, leg_y + 9), (lx + 20, leg_y + 9)], fill=(255, 71, 87, 180), width=2)
+    draw.text((lx + 26, leg_y + 1), lbl_enemy, fill=(160, 180, 200), font=f_l3)
+    lx += 26 + ui_common.text_width(lbl_enemy, f_l3) + gap
 
     lbl_sunk = i18n.t("report.legend_sunk", lang)
+    f_l4 = assets.font(13, lbl_sunk)
     draw.line([(lx + 2, leg_y + 5), (lx + 10, leg_y + 13)], fill=ENEMY_RED, width=2)
     draw.line([(lx + 2, leg_y + 13), (lx + 10, leg_y + 5)], fill=ENEMY_RED, width=2)
-    draw.text((lx + 17, leg_y + 1), lbl_sunk, fill=(160, 180, 200), font=f_leg)
-    lx += 17 + ui_common.text_width(lbl_sunk, f_leg) + gap
+    draw.text((lx + 16, leg_y + 1), lbl_sunk, fill=(160, 180, 200), font=f_l4)
+    lx += 16 + ui_common.text_width(lbl_sunk, f_l4) + gap
 
-    lbl_own_kill = "本人亲手击沉" if lang == "zh" else i18n.t("report.sunk_targets_title", lang)
+    lbl_own_kill = i18n.t("report.legend_own_kill", lang)
+    f_l5 = assets.font(13, lbl_own_kill)
+    safe_own_kill = ui_common.fit_text_ellipsis(lbl_own_kill, f_l5, max(40, max_lx - lx - 18))
     draw.ellipse(
         (lx, leg_y + 3, lx + 12, leg_y + 15),
         fill=(215, 42, 58),
         outline=(255, 211, 42),
         width=2,
     )
-    draw.text((lx + 18, leg_y + 1), lbl_own_kill, fill=(255, 215, 110), font=f_leg)
+    draw.text((lx + 18, leg_y + 1), safe_own_kill, fill=(255, 215, 110), font=f_l5)
 
     return card_h

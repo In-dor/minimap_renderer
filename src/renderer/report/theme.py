@@ -19,8 +19,8 @@ PANEL_Y = 518
 LEFT_COL_W = 760
 RIGHT_COL_W = 1545  # 760 + 25 + 1545 = 2330 (x: 35 .. 2365)
 LEFT_CARD_H = 846
-HP_CARD_H = 330
-CHAT_MIN_H = LEFT_CARD_H - HP_CARD_H - 18  # 498px aligns cleanly with left minimap bottom
+HP_CARD_H = 390
+CHAT_MIN_H = LEFT_CARD_H - HP_CARD_H - 18  # 438px aligns cleanly with left minimap bottom
 HALF_W = (CANVAS_W - 2 * MARGIN_X - COLUMN_GAP) // 2  # 1152px
 
 # Dark naval palette tokens
@@ -79,12 +79,14 @@ def format_datetime_zh(dt_str: str, lang: str = i18n.DEFAULT_LANG) -> str:
                 year, month, day = p0, int(p1), int(p2)
             else:
                 return dt_str
-            if norm in ("zh", "ja"):
-                date_str = f"{year}年{month:02d}月{day:02d}日"
-            elif norm == "ko":
-                date_str = f"{year}년 {month:02d}월 {day:02d}일"
-            else:
-                date_str = f"{year}-{month:02d}-{day:02d}"
+            date_str = i18n.t(
+                "report.date_fmt",
+                norm,
+                default=f"{year}-{month:02d}-{day:02d}",
+                year=year,
+                month=month,
+                day=day,
+            )
             return f"{date_str} {time_part}".strip()
         return dt_str
     except Exception:
@@ -99,10 +101,54 @@ class ReportAssets:
         self.lang = i18n.normalize_lang(lang)
 
     def font(self, size: int, text: str = "") -> ImageFont.FreeTypeFont:
-        """Returns script-matched font when ``text`` is provided, else language UI font."""
-        if text:
+        """Returns language-aligned font for UI text, falling back to script-matched font."""
+        if not text:
+            return self.resman.load_font_for_lang(self.lang, size=size)
+
+        has_kana = False
+        has_hangul = False
+        has_hanzi = False
+        has_ext_a = False
+        has_thai = False
+        has_cjk_sym = False
+
+        for ch in text:
+            code = ord(ch)
+            if (0x3040 <= code <= 0x30FF) or (0x31F0 <= code <= 0x31FF):
+                has_kana = True
+            elif (
+                (0xAC00 <= code <= 0xD7AF)
+                or (0x1100 <= code <= 0x11FF)
+                or (0x3130 <= code <= 0x318F)
+                or (0xA960 <= code <= 0xA97F)
+                or (0xD7B0 <= code <= 0xD7FF)
+            ):
+                has_hangul = True
+            elif 0x3400 <= code <= 0x4DBF:
+                has_hanzi = True
+                has_ext_a = True
+            elif (0x4E00 <= code <= 0x9FFF) or (0xF900 <= code <= 0xFAFF):
+                has_hanzi = True
+            elif 0x0E00 <= code <= 0x0E7F:
+                has_thai = True
+            elif (
+                (0x2500 <= code <= 0x27BF)
+                or (0x3000 <= code <= 0x33FF)
+                or (0xFF00 <= code <= 0xFFEF)
+            ):
+                has_cjk_sym = True
+
+        if has_thai or has_ext_a:
             return self.resman.load_font_with_text(text, size=size)
-        return self.resman.load_font_for_lang(self.lang, size=size)
+        if self.lang == "ja" and not has_hangul:
+            return self.resman.load_font_for_lang("ja", size=size)
+        if self.lang == "ko" and not has_hanzi and not has_kana:
+            return self.resman.load_font_for_lang("ko", size=size)
+        if self.lang == "zh" and not has_kana and not has_hangul:
+            return self.resman.load_font_for_lang("zh", size=size)
+        if self.lang == "en" and not (has_hanzi or has_kana or has_hangul or has_cjk_sym):
+            return self.resman.load_font_for_lang("en", size=size)
+        return self.resman.load_font_with_text(text, size=size)
 
     def load_icon(
         self,
@@ -115,9 +161,8 @@ class ReportAssets:
     def load_counter_or_frag_icon(
         self, icon_name: str, size: tuple[int, int]
     ) -> Image.Image | None:
-        ic = self.resman.load_image_fallback([icon_name], path="counter_icons", size=size)
-        if ic is not None:
-            return ic
+        if self.resman.resource_exists(icon_name, path="counter_icons"):
+            return self.resman.load_image_fallback([icon_name], path="counter_icons", size=size)
         return self.resman.load_image_fallback([icon_name], path="frag_icons", size=size)
 
     def load_achievement_icon(

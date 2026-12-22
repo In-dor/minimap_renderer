@@ -1,4 +1,4 @@
-"""Dual-team scoreboard panels renderer with raw_xp fallback and deduplicated medals."""
+"""Dual-team scoreboard panels renderer with class silhouette bar and --compact-ops folding."""
 
 from __future__ import annotations
 
@@ -7,20 +7,88 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from renderer import i18n, ui_common
+from renderer.const import SPECIES_ORDER
 from renderer.const import TIER_ROMAN_REPORT as TIER_ROMAN
 from renderer.report.model import SPECIES_SHORT
 from renderer.report.theme import (
+    ACCENT_CYAN,
     ALLY_GREEN,
     CARD_BG,
     CARD_BORDER,
     CARD_HEADER_BG,
     COLUMN_GAP,
     ENEMY_RED,
+    GOLD,
     HALF_W,
     MARGIN_X,
     PANEL_Y,
     ReportAssets,
 )
+
+_ALL_SPECIES_ORDER = (*SPECIES_ORDER, "Auxiliary")
+
+
+def apply_compact_ops_folding(
+    allies: list[dict[str, Any]],
+    enemies: list[dict[str, Any]],
+    *,
+    enabled: bool = False,
+    is_operation: bool = False,
+    top_limit: int = 15,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Hierarchically folds low-threat AI waves in large (>15 enemy) PvE/Operation matches.
+
+    Keeps all non-bots, all ``frags > 0`` ships, any ship that killed the owner, plus top
+    damage AI up to ``max(len(allies), top_limit)`` (excluding 0-dmg & 0-frag AI), and folds
+    the rest into a single summary dict.
+    """
+    if not enabled or len(enemies) <= top_limit:
+        return enemies, None
+
+    bot_count = sum(1 for p in enemies if p.get("is_bot"))
+    if not is_operation and bot_count < len(enemies) // 2:
+        return enemies, None
+
+    protected_ids: set[int] = set()
+    for idx, p in enumerate(enemies):
+        if (not p.get("is_bot")) or int(p.get("frags", 0)) > 0 or p.get("killed_owner"):
+            protected_ids.add(idx)
+
+    # Active remaining AI (damage > 0) sorted by damage desc
+    active_candidates = [
+        idx
+        for idx, p in enumerate(enemies)
+        if idx not in protected_ids and float(p.get("damage_dealt", 0.0)) > 0.0
+    ]
+    active_candidates.sort(
+        key=lambda i: (
+            float(enemies[i].get("damage_dealt", 0.0)),
+            int(enemies[i].get("base_xp", 0)),
+        ),
+        reverse=True,
+    )
+
+    cap = max(len(allies), top_limit)
+    keep_ids = set(protected_ids)
+    for idx in active_candidates:
+        if len(keep_ids) >= cap:
+            break
+        keep_ids.add(idx)
+
+    if len(keep_ids) >= len(enemies):
+        return enemies, None
+
+    kept = [p for idx, p in enumerate(enemies) if idx in keep_ids]
+    folded = [p for idx, p in enumerate(enemies) if idx not in keep_ids]
+    summary = {
+        "count": len(folded),
+        "sunk": sum(1 for p in folded if p.get("is_sunk")),
+        "alive": sum(1 for p in folded if not p.get("is_sunk")),
+        "damage": sum(float(p.get("damage_dealt", 0.0)) for p in folded),
+        "frags": sum(int(p.get("frags", 0)) for p in folded),
+        "planes": sum(int(p.get("planes_killed", 0)) for p in folded),
+    }
+    return kept, summary
 
 
 def _normalize_player_medals(raw_medals: Any) -> list[tuple[int, str, int]]:
@@ -43,9 +111,102 @@ def _normalize_player_medals(raw_medals: Any) -> list[tuple[int, str, int]]:
     return [(agg[c][0], agg[c][1], agg[c][2]) for c in ordered]
 
 
+def _draw_class_survival_bar(
+    img: Image.Image,
+    start_x: int,
+    bar_y: int,
+    full_plist: list[dict[str, Any]],
+    team_color: tuple[int, int, int],
+    assets: ReportAssets,
+) -> None:
+    """Draws per-ship survival silhouettes (<=20 ships) or class count badges (>20 ships)."""
+    lang = assets.lang
+    pdraw = ImageDraw.Draw(img)
+    pdraw.rectangle(
+        (start_x + 1, bar_y, start_x + HALF_W - 1, bar_y + 28),
+        fill=(15, 22, 33, 220),
+    )
+    pdraw.line(
+        [(start_x + 14, bar_y + 28), (start_x + HALF_W - 14, bar_y + 28)],
+        fill=(28, 42, 60, 255),
+        width=1,
+    )
+
+    alive_total = sum(1 for p in full_plist if not p.get("is_sunk"))
+    total_ships = len(full_plist)
+    ratio_txt = i18n.t("report.alive_ratio", lang, alive=alive_total, total=total_ships)
+    f_ratio = assets.font(12, ratio_txt)
+    ratio_w = ui_common.text_width(ratio_txt, f_ratio)
+    pdraw.text(
+        (start_x + HALF_W - 22 - ratio_w, bar_y + 6),
+        ratio_txt,
+        fill=team_color if alive_total > 0 else (120, 134, 150),
+        font=f_ratio,
+    )
+
+    species_rank = {sp: idx for idx, sp in enumerate(_ALL_SPECIES_ORDER)}
+    cx = start_x + 22
+    max_x = start_x + HALF_W - 32 - ratio_w
+
+    if total_ships <= 20:
+        ordered = sorted(
+            full_plist,
+            key=lambda p: (
+                species_rank.get(p.get("species", ""), 99),
+                1 if p.get("is_sunk") else 0,
+            ),
+        )
+        ico_w, ico_h = 24, 13
+        gap = 6
+        if ordered and len(ordered) * (ico_w + gap) > (max_x - cx):
+            ico_w, ico_h, gap = 20, 11, 4
+        for p in ordered:
+            if cx + ico_w > max_x:
+                break
+            sp = str(p.get("species", "Battleship"))
+            is_sunk = bool(p.get("is_sunk"))
+            ico = assets.load_tinted_ship_icon(sp, team_color, ico_w, ico_h)
+            if ico is not None:
+                if is_sunk:
+                    a = ico.getchannel("A").point(lambda v: int(v * 0.30))
+                    ico.putalpha(a)
+                img.alpha_composite(ico, (cx, bar_y + (28 - ico_h) // 2))
+            cx += ico_w + gap
+    else:
+        f_badge = assets.font(12, "BB 0/99")
+        for sp in _ALL_SPECIES_ORDER:
+            sp_ships = [p for p in full_plist if p.get("species") == sp]
+            if not sp_ships:
+                continue
+            sp_alive = sum(1 for p in sp_ships if not p.get("is_sunk"))
+            sp_tot = len(sp_ships)
+            short = SPECIES_SHORT.get(sp, sp[:2].upper())
+            badge_txt = f"{short} {sp_alive}/{sp_tot}"
+            tw = ui_common.text_width(badge_txt, f_badge)
+            bw = 26 + tw + 12
+            if cx + bw > max_x:
+                break
+            fg = team_color if sp_alive > 0 else (120, 134, 150)
+            bg = (22, 34, 48, 230) if sp_alive > 0 else (18, 26, 38, 190)
+            pdraw.rounded_rectangle(
+                (cx, bar_y + 4, cx + bw, bar_y + 24),
+                radius=5,
+                fill=bg,
+                outline=(*fg, 140),
+                width=1,
+            )
+            ico = assets.load_tinted_ship_icon(sp, fg, 18, 10)
+            if ico is not None:
+                img.alpha_composite(ico, (cx + 6, bar_y + 9))
+            pdraw = ImageDraw.Draw(img)
+            pdraw.text((cx + 28, bar_y + 6), badge_txt, fill=fg, font=f_badge)
+            cx += bw + 10
+
+
 def _render_single_team_panel(
     img: Image.Image,
     start_x: int,
+    panel_y: int,
     panel_h: int,
     max_rows: int,
     row_h: int,
@@ -53,7 +214,9 @@ def _render_single_team_panel(
     team_color: tuple[int, int, int],
     team_dmg: float,
     team_k: int,
+    team_pk: int,
     plist: list[dict[str, Any]],
+    full_plist: list[dict[str, Any]],
     ally_team_id: int,
     max_match_dmg: float,
     has_pb: bool,
@@ -61,72 +224,74 @@ def _render_single_team_panel(
     assets: ReportAssets,
     num_divs: int = 0,
     is_winning_side: bool = False,
+    folded_summary: dict[str, Any] | None = None,
 ) -> None:
     lang = assets.lang
-    p_box = (start_x, PANEL_Y, start_x + HALF_W, PANEL_Y + panel_h)
+    p_box = (start_x, panel_y, start_x + HALF_W, panel_y + panel_h)
     ui_common.draw_rounded_rect_aa(
         img, p_box, radius=12, fill=CARD_BG, outline=CARD_BORDER, width=1
     )
 
     ui_common.draw_rounded_rect_aa(
         img,
-        (start_x, PANEL_Y, start_x + HALF_W, PANEL_Y + 52),
+        (start_x, panel_y, start_x + HALF_W, panel_y + 52),
         radius=12,
         fill=CARD_HEADER_BG,
         corners=(True, True, False, False),
     )
     ui_common.draw_rounded_rect_aa(
         img,
-        (start_x, PANEL_Y, start_x + 8, PANEL_Y + 52),
+        (start_x, panel_y, start_x + 8, panel_y + 52),
         radius=12,
         fill=(*team_color, 255),
         corners=(True, False, False, False),
     )
     pdraw = ImageDraw.Draw(img)
 
-    pdraw.text(
-        (start_x + 25, PANEL_Y + 14),
-        team_name,
-        fill=(255, 255, 255),
-        font=assets.font(21, team_name),
-    )
-    team_pk = sum(p.get("planes_killed", 0) for p in plist)
+    f_tname = assets.font(21, team_name)
+    safe_tname = ui_common.fit_text_ellipsis(team_name, f_tname, 520)
+    pdraw.text((start_x + 25, panel_y + 14), safe_tname, fill=(255, 255, 255), font=f_tname)
+
     div_str = i18n.t("report.team_divs", lang, count=num_divs) if num_divs > 0 else ""
     team_summary = (
         i18n.t("report.team_summary", lang, frags=team_k, planes=team_pk, damage=f"{team_dmg:,.0f}")
         + div_str
     )
     f_sum = assets.font(16, team_summary)
-    sum_w = ui_common.text_width(team_summary, f_sum)
+    sum_safe = ui_common.fit_text_ellipsis(team_summary, f_sum, 560)
+    sum_w = ui_common.text_width(sum_safe, f_sum)
     pdraw.text(
-        (start_x + HALF_W - 22 - sum_w, PANEL_Y + 16),
-        team_summary,
+        (start_x + HALF_W - 22 - sum_w, panel_y + 16),
+        sum_safe,
         fill=team_color,
         font=f_sum,
     )
 
-    # Column Subheaders (right-aligned numeric headers match their numeric cell anchors)
-    col_y = PANEL_Y + 60
-    f_col = assets.font(15)
+    # Ship class survival silhouette bar right below team header (height 28px)
+    _draw_class_survival_bar(img, start_x, panel_y + 52, full_plist, team_color, assets)
+    pdraw = ImageDraw.Draw(img)
+
+    # Column Subheaders (all numeric headers share right-aligned anchors with their values)
+    col_y = panel_y + 88
     hdr_col = (110, 128, 148)
 
+    def _draw_hdr_left(left_x: int, txt: str, color=hdr_col) -> None:
+        fh = assets.font(14, txt)
+        pdraw.text((left_x, col_y), txt, fill=color, font=fh)
+
+    def _draw_hdr_center(center_x: int, txt: str, color=hdr_col) -> None:
+        fh = assets.font(14, txt)
+        pdraw.text((center_x - ui_common.text_width(txt, fh) // 2, col_y), txt, fill=color, font=fh)
+
     def _draw_hdr_right(right_x: int, txt: str, color=hdr_col) -> None:
-        fh = assets.font(15, txt)
+        fh = assets.font(14, txt)
         pdraw.text((right_x - ui_common.text_width(txt, fh), col_y), txt, fill=color, font=fh)
 
     if has_pb:
-        pdraw.text(
-            (start_x + 18, col_y), i18n.t("report.col_ship", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 222, col_y), i18n.t("report.col_player", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 457, col_y), i18n.t("report.col_frags", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 498, col_y), i18n.t("report.col_planes", lang), fill=hdr_col, font=f_col
-        )
+        _draw_hdr_left(start_x + 18, i18n.t("report.col_ship", lang))
+        _draw_hdr_left(start_x + 222, i18n.t("report.col_player", lang))
+        _draw_hdr_center(start_x + 470, i18n.t("report.col_frags", lang))
+        _draw_hdr_center(start_x + 511, i18n.t("report.col_planes", lang))
         _draw_hdr_right(start_x + 630, i18n.t("report.col_damage", lang))
         _draw_hdr_right(start_x + 714, i18n.t("report.col_spotting", lang))
         _draw_hdr_right(start_x + 798, i18n.t("report.col_received", lang))
@@ -139,41 +304,23 @@ def _render_single_team_panel(
             xp_hdr = i18n.t(xp_hdr_key, lang)
             xp_hdr_col = (215, 195, 110) if is_winning_side else hdr_col
         _draw_hdr_right(start_x + 964, xp_hdr, color=xp_hdr_col)
-        pdraw.text(
-            (start_x + 978, col_y),
-            i18n.t("report.col_status_honors", lang),
-            fill=hdr_col,
-            font=f_col,
-        )
+        _draw_hdr_left(start_x + 978, i18n.t("report.col_status_honors", lang))
     else:
-        pdraw.text(
-            (start_x + 18, col_y), i18n.t("report.col_ship", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 275, col_y), i18n.t("report.col_player", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 585, col_y), i18n.t("report.col_frags", lang), fill=hdr_col, font=f_col
-        )
-        pdraw.text(
-            (start_x + 642, col_y), i18n.t("report.col_planes", lang), fill=hdr_col, font=f_col
-        )
+        _draw_hdr_left(start_x + 18, i18n.t("report.col_ship", lang))
+        _draw_hdr_left(start_x + 275, i18n.t("report.col_player", lang))
+        _draw_hdr_center(start_x + 599, i18n.t("report.col_frags", lang))
+        _draw_hdr_center(start_x + 655, i18n.t("report.col_planes", lang))
         _draw_hdr_right(start_x + 820, i18n.t("report.col_damage", lang))
         _draw_hdr_right(start_x + 950, i18n.t("report.col_received", lang))
-        pdraw.text(
-            (start_x + 980, col_y),
-            i18n.t("report.col_status_honors", lang),
-            fill=hdr_col,
-            font=f_col,
-        )
+        _draw_hdr_left(start_x + 980, i18n.t("report.col_status_honors", lang))
 
     pdraw.line(
-        [(start_x + 20, col_y + 26), (start_x + HALF_W - 20, col_y + 26)],
+        [(start_x + 20, col_y + 24), (start_x + HALF_W - 20, col_y + 24)],
         fill=(28, 42, 60, 255),
         width=1,
     )
 
-    row_y = col_y + 34
+    row_y = col_y + 32
     f_num16 = assets.font(16)
     f_num15 = assets.font(15)
     f_num14 = assets.font(14)
@@ -254,7 +401,10 @@ def _render_single_team_panel(
         name_slot_end = start_x + (446 if has_pb else 575)
 
         if div_num > 0:
-            badge_w = 36
+            b_text = i18n.t("report.div_short", lang, num=div_num)
+            f_b = assets.font(13, b_text)
+            bw = ui_common.text_width(b_text, f_b)
+            badge_w = max(34, bw + 12)
             badge_h = 22
             badge_box = (px_cur, ry + 7, px_cur + badge_w, ry + 7 + badge_h)
             if is_own_div:
@@ -270,9 +420,6 @@ def _render_single_team_panel(
                 b_fill, b_out, t_col = enemy_badges[(div_num - 1) % len(enemy_badges)]
 
             pdraw.rounded_rectangle(badge_box, radius=4, fill=b_fill, outline=b_out, width=1)
-            b_text = f"队{div_num}" if lang == "zh" else f"D{div_num}"
-            f_b = assets.font(13, b_text)
-            bw = ui_common.text_width(b_text, f_b)
             pdraw.text((px_cur + (badge_w - bw) // 2, ry + 9), b_text, fill=t_col, font=f_b)
             px_cur += badge_w + 6
 
@@ -341,30 +488,26 @@ def _render_single_team_panel(
         pdraw.text((dmg_right_x - dw, ry + 7), d_val, fill=d_col, font=f_num16)
 
         if has_pb:
-            # Spotting Damage
             sp_dmg = p.get("spotting_damage", 0)
             sp_val = f"{sp_dmg:,d}" if sp_dmg > 0 else "-"
             sp_col = (0, 215, 210) if sp_dmg >= 60000 else (145, 172, 195)
             spw = ui_common.text_width(sp_val, f_num16)
             pdraw.text((start_x + 714 - spw, ry + 7), sp_val, fill=sp_col, font=f_num16)
 
-            # Damage Taken
             t_val = f"{p['damage_taken']:,.0f}"
             tw = ui_common.text_width(t_val, f_num16)
             pdraw.text((start_x + 798 - tw, ry + 7), t_val, fill=(150, 165, 180), font=f_num16)
 
-            # Potential Damage
             agro_dmg = p.get("potential_damage", 0)
             agro_val = f"{agro_dmg:,d}" if agro_dmg > 0 else "-"
             agro_col = (130, 185, 235) if agro_dmg >= 1000000 else (145, 165, 185)
             agrow = ui_common.text_width(agro_val, f_num16)
             pdraw.text((start_x + 892 - agrow, ry + 7), agro_val, fill=agro_col, font=f_num16)
 
-            # Base XP (or Raw XP fallback when all base_xp == 0)
             xp_num = p.get("raw_xp", 0) if use_raw_xp else p.get("base_xp", 0)
             xp_val = f"{xp_num:,d}" if xp_num > 0 else "-"
             xp_col = (
-                (255, 215, 60)
+                GOLD
                 if xp_num >= 1500
                 else ((245, 245, 245) if xp_num >= 1000 else (185, 200, 215))
             )
@@ -462,23 +605,52 @@ def _render_single_team_panel(
                 pdraw.text(
                     (m_start_x + (icon_size - ov_w) // 2, ry + 8),
                     ov_s,
-                    fill=(255, 215, 60),
+                    fill=GOLD,
                     font=f_ov,
                 )
 
-    if len(plist) < max_rows:
-        empty_top = row_y + len(plist) * row_h + 12
-        if PANEL_Y + panel_h - empty_top >= 48:
-            note = (
-                f"共 {len(plist)} 艘参战舰船 · 已完整列出（对局存在波次增援，两侧面板等高对齐）"
-                if lang == "zh"
-                else f"{len(plist)} ships listed (panels height-aligned for multi-wave battles)"
-            )
+    drawn_rows = len(plist)
+    if folded_summary is not None:
+        ry = row_y + drawn_rows * row_h
+        sum_box = (start_x + 10, ry - 2, start_x + HALF_W - 10, ry + row_h - 8)
+        ui_common.draw_rounded_rect_aa(
+            img,
+            sum_box,
+            radius=8,
+            fill=(26, 36, 52, 235),
+            outline=(*ACCENT_CYAN, 200),
+            width=1,
+        )
+        pdraw = ImageDraw.Draw(img)
+        fold_txt = i18n.t(
+            "report.compact_ops_row",
+            lang,
+            count=folded_summary["count"],
+            sunk=folded_summary["sunk"],
+            alive=folded_summary["alive"],
+            damage=f"{folded_summary['damage']:,.0f}",
+        )
+        f_fold = assets.font(15, fold_txt)
+        safe_fold = ui_common.fit_text_ellipsis(fold_txt, f_fold, HALF_W - 60)
+        fw = ui_common.text_width(safe_fold, f_fold)
+        pdraw.text(
+            (start_x + (HALF_W - fw) // 2, ry + (row_h - 24) // 2),
+            safe_fold,
+            fill=(165, 228, 240),
+            font=f_fold,
+        )
+        drawn_rows += 1
+
+    if drawn_rows < max_rows:
+        empty_top = row_y + drawn_rows * row_h + 12
+        if panel_y + panel_h - empty_top >= 48:
+            note = i18n.t("report.multi_wave_note", lang, count=len(full_plist))
             f_note = assets.font(13, note)
-            nw = ui_common.text_width(note, f_note)
+            safe_note = ui_common.fit_text_ellipsis(note, f_note, HALF_W - 60)
+            nw = ui_common.text_width(safe_note, f_note)
             pdraw.text(
                 (start_x + (HALF_W - nw) // 2, empty_top + 10),
-                note,
+                safe_note,
                 fill=(85, 105, 128),
                 font=f_note,
             )
@@ -493,6 +665,10 @@ def render_team_scoreboards(
     max_rows: int,
     row_h: int,
     assets: ReportAssets,
+    *,
+    panel_y: int = PANEL_Y,
+    full_enemies: list[dict[str, Any]] | None = None,
+    enemy_folded_summary: dict[str, Any] | None = None,
 ) -> None:
     """Renders left (ally) and right (enemy) team scoreboard panels."""
     lang = assets.lang
@@ -503,25 +679,25 @@ def render_team_scoreboards(
     is_draw = bool(data["is_draw"])
     is_unfin = bool(data.get("is_unfinished", False))
 
+    all_enemies = full_enemies if full_enemies is not None else enemies
+
     tot_ally_dmg = sum(p["damage_dealt"] for p in allies)
     tot_ally_k = sum(p["frags"] for p in allies)
-    tot_enemy_dmg = sum(p["damage_dealt"] for p in enemies)
-    tot_enemy_k = sum(p["frags"] for p in enemies)
+    tot_ally_pk = sum(p.get("planes_killed", 0) for p in allies)
+    tot_enemy_dmg = sum(p["damage_dealt"] for p in all_enemies)
+    tot_enemy_k = sum(p["frags"] for p in all_enemies)
+    tot_enemy_pk = sum(p.get("planes_killed", 0) for p in all_enemies)
     max_match_dmg = max([p["damage_dealt"] for p in data["players"]] + [1.0])
 
-    # Dynamic multi-team safe division counts (team_id != ally_team_id instead of 1 - ally_team_id)
     team_divs = data.get("team_division_counts", {})
     ally_div_count = team_divs.get(ally_team_id, 0)
     enemy_div_count = sum(cnt for tid, cnt in team_divs.items() if tid != ally_team_id)
 
-    ally_panel_title = (
-        f"友方舰队 (Allies · {len(allies)} 艘战舰)"
-        if lang == "zh"
-        else f"{i18n.t('report.ally_team', lang)} ({len(allies)})"
-    )
+    ally_panel_title = i18n.t("report.ally_team_header", lang, count=len(allies))
     _render_single_team_panel(
         img,
         MARGIN_X,
+        panel_y,
         panel_h,
         max_rows,
         row_h,
@@ -529,6 +705,8 @@ def render_team_scoreboards(
         ALLY_GREEN,
         tot_ally_dmg,
         tot_ally_k,
+        tot_ally_pk,
+        allies,
         allies,
         ally_team_id,
         max_match_dmg,
@@ -539,14 +717,11 @@ def render_team_scoreboards(
         is_winning_side=bool(is_vic and has_pb),
     )
 
-    enemy_panel_title = (
-        f"敌方舰队 (Enemies · {len(enemies)} 艘战舰)"
-        if lang == "zh"
-        else f"{i18n.t('report.enemy_team', lang)} ({len(enemies)})"
-    )
+    enemy_panel_title = i18n.t("report.enemy_team_header", lang, count=len(all_enemies))
     _render_single_team_panel(
         img,
         MARGIN_X + HALF_W + COLUMN_GAP,
+        panel_y,
         panel_h,
         max_rows,
         row_h,
@@ -554,7 +729,9 @@ def render_team_scoreboards(
         ENEMY_RED,
         tot_enemy_dmg,
         tot_enemy_k,
+        tot_enemy_pk,
         enemies,
+        all_enemies,
         ally_team_id,
         max_match_dmg,
         has_pb,
@@ -562,4 +739,8 @@ def render_team_scoreboards(
         assets,
         num_divs=enemy_div_count,
         is_winning_side=bool((not is_vic) and (not is_draw) and (not is_unfin) and has_pb),
+        folded_summary=enemy_folded_summary,
     )
+
+
+__all__ = ["apply_compact_ops_folding", "render_team_scoreboards"]

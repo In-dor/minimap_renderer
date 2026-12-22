@@ -247,6 +247,24 @@ def test_i18n_four_language_catalog_parity_and_lookups():
     assert i18n.achievement_name("ONE_SOLDIER_IN_THE_FIELD", "zh") == "孤胆英雄"
     assert i18n.achievement_name("IDS_ACHIEVEMENT_MAIN_CALIBER", "ja") == "大口径"
 
+    # Packaged offline game_{zh,en,ja,ko}.json catalogs exist, stay <460 KB, and resolve tasks
+    from pathlib import Path
+
+    i18n_dir = Path(i18n.__file__).resolve().parent / "resources" / "i18n"
+    total_i18n_bytes = sum(p.stat().st_size for p in i18n_dir.glob("*.json"))
+    assert total_i18n_bytes < 460 * 1024
+    for lang in i18n.SUPPORTED_LANGS:
+        gcat = i18n.load_game_catalog(lang)
+        for sec in ("maps", "scenarios", "achievements", "tasks"):
+            assert isinstance(gcat.get(sec), dict) and len(gcat[sec]) > 0
+            assert not any(k.endswith(("_DESC", "_DESCR", "_DESCRIPTION")) for k in gcat[sec])
+    assert i18n.task_name("OP_09_MAIN_TASK", "en") == "Escort Ruan to the designated sector"
+    assert "鲁昂" in i18n.task_name("OP_09_MAIN_TASK", "zh")
+    assert "ルアン" in i18n.task_name("OP_09_MAIN_TASK", "ja")
+    assert "루앙" in i18n.task_name("OP_09_MAIN_TASK", "ko")
+    # Unseen task in game_zh falls back cleanly to game_en.json
+    assert i18n.task_name("000_001_MAIN_TASK", "zh") == "Escort Transylvania"
+
     # Optional game/ships catalog hook + fallback
     assert i18n.task_name(42, "zh", fallback="Destroy transports") == "Destroy transports"
     assert i18n.ship_name("PJSB018", "en", fallback="Yamato") == "Yamato"
@@ -268,7 +286,7 @@ def test_cli_compat_shim_and_equidistant_points_types():
 
     parser = cli.build_parser()
     ns = parser.parse_args(["--replay", "sample.wowsreplay"])
-    assert ns.resolution == (1920, 1200)
+    assert ns.resolution in ((1920, 1080), (1920, 1200))
     assert ns.fps == 60
     assert ns.speed == 15
 

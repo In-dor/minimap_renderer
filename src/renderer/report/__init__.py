@@ -7,6 +7,8 @@ Re-exports all legacy public and test symbols from the former monolithic
 from __future__ import annotations
 
 from renderer.report.cards.chat import _compute_chat_layout, compute_chat_layout
+from renderer.report.cards.header import compute_operation_tasks_card_height
+from renderer.report.cards.scoreboard import apply_compact_ops_folding
 from renderer.report.extractor import _determine_finish_reason, parse_replay_report
 from renderer.report.model import (
     ACHIEVEMENT_NAMES,
@@ -70,7 +72,9 @@ __all__ = [
     "_select_font_path_for_text",
     "_text_width",
     "_wrap_text_two_lines",
+    "apply_compact_ops_folding",
     "compute_chat_layout",
+    "compute_operation_tasks_card_height",
     "decode_quick_command",
     "draw_rounded_rect_aa",
     "extract_post_battle_results",

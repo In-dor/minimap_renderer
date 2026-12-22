@@ -716,3 +716,241 @@ def test_single_pass_chat_layout_base_flags_and_achievement_overflow(tmp_path, m
     with Image.open(out_png) as im:
         assert im.mode == "RGB"
         assert im.width == 2400
+
+
+def test_four_languages_render_1511_and_hero_metrics(tmp_path):
+    """Wave 2B: zh/en/ja/ko rendering on 1511 + Hero multi-dim metrics & dual-layer timeline."""
+    r1511 = _require_replay("1511.wowsreplay")
+    with open(r1511, "rb") as fp:
+        info = ReplayParser(fp).get_info()
+
+    expected_map_titles = {
+        "zh": "大西洋",
+        "en": "The Atlantic",
+        "ja": "大西洋",
+        "ko": "대서양",
+    }
+    expected_quick_substr = {
+        "zh": "注意扇区",
+        "en": "Attention to sector",
+        "ja": "セクター",
+        "ko": "구역",
+    }
+
+    for lang in ("zh", "en", "ja", "ko"):
+        opts = report.ReportOptions(lang=lang)
+        data = parse_replay_report(r1511, replay_info=info, options=opts)
+        assert data["lang"] == lang
+        assert data["map_title"] == expected_map_titles[lang]
+        assert data["operation"]["is_operation"] is False
+
+        # Hero multi-dimensional efficiency metrics verified against 1511 0x22 data
+        ow = data["owner"]
+        assert ow["distance_km"] == pytest.approx(20.8, abs=0.2)
+        assert ow["main_shots"] == 96
+        assert ow["main_hits"] == 41
+        assert ow["main_hit_rate"] == pytest.approx(42.7, abs=0.2)
+        assert ow["has_cap_def_stats"] is True
+        assert ow["capture_points"] == 0
+        assert ow["defense_points"] == 0
+        assert ow["spotted_count"] == 1
+        pen_keys = [item["key"] for item in ow["main_caliber_penetration"]]
+        assert "penetration" in pen_keys and "overpenetration" in pen_keys
+
+        # Dual-layer timeline data populated
+        tac = data["tactical"]
+        assert len(tac["score_timeline"]) > 50
+        assert len(tac["owner_dmg_timeline"]) > 100
+        assert tac["owner_dmg_timeline"][-1][1] == pytest.approx(75863.0, abs=2.0)
+        assert len(tac["cap_flips"]) >= 3
+
+        quick_msgs = [c["message"] for c in data["chat"] if c.get("is_quick_cmd")]
+        assert any(expected_quick_substr[lang] in m for m in quick_msgs)
+
+        out_png = str(tmp_path / f"1511_{lang}.png")
+        render_battle_report_card(data, out_png, options=opts)
+        with Image.open(out_png) as im:
+            assert im.mode == "RGB"
+            assert im.width == 2400
+            assert im.height > 2400
+
+
+def test_operation_star_header_compact_ops_and_armsrace_exclusion(tmp_path):
+    """Wave 2B: Operation star header + tasks card + --compact-ops compression & ArmsRace guard."""
+    r_op = _require_replay("1410_operation.wowsreplay")
+    with open(r_op, "rb") as fp:
+        info_op = ReplayParser(fp).get_info()
+
+    data_full = parse_replay_report(
+        r_op, replay_info=info_op, options=report.ReportOptions(lang="zh", compact_ops=False)
+    )
+    op = data_full["operation"]
+    assert op["is_operation"] is True
+    assert op["stars"] == 0  # Defeat -> 0 gold stars
+    assert op["primary_total"] == 3
+    assert op["secondary_total"] == 5
+    assert op["secondary_done"] == 3
+    assert len(op["tasks"]) == 8
+    assert data_full["owner"]["capture_points"] == 5
+    assert data_full["owner"]["defense_points"] == 0
+    assert len(data_full["owner"]["sunk_targets"]) >= 5
+
+    full_png = str(tmp_path / "op_full.png")
+    compact_png = str(tmp_path / "op_compact.png")
+    render_battle_report_card(data_full, full_png, compact_ops=False)
+    render_battle_report_card(data_full, compact_png, compact_ops=True)
+
+    with Image.open(full_png) as im_full, Image.open(compact_png) as im_compact:
+        assert im_full.mode == "RGB" and im_compact.mode == "RGB"
+        assert im_full.width == 2400 and im_compact.width == 2400
+        assert im_full.height > 5500
+        assert im_compact.height < 3200
+        assert im_full.height - im_compact.height > 2500
+
+    # Victory Operation (148) earns 5/5 gold stars and compresses significantly
+    r148 = _require_replay("148.wowsreplay")
+    with open(r148, "rb") as fp:
+        info_148 = ReplayParser(fp).get_info()
+    d148 = parse_replay_report(
+        r148, replay_info=info_148, options=report.ReportOptions(lang="en", compact_ops=True)
+    )
+    assert d148["is_victory"] is True
+    assert d148["operation"]["is_operation"] is True
+    assert d148["operation"]["stars"] == 5
+    assert d148["owner"]["capture_points"] == 6
+    out_148 = str(tmp_path / "op_148_compact.png")
+    generate_battle_report(
+        r148,
+        out_148,
+        replay_info=info_148,
+        options=report.ReportOptions(lang="en"),
+        compact_ops=True,
+    )
+    with Image.open(out_148) as im_148:
+        assert im_148.mode == "RGB" and im_148.width == 2400 and im_148.height < 3000
+
+    # Arms Race (125.wowsreplay) must NOT trigger Operation mode despite hidden['tasks']
+    r125 = _require_replay("125.wowsreplay")
+    d125 = parse_replay_report(r125)
+    assert d125["operation"]["is_operation"] is False
+
+
+def test_anon_global_privacy_redaction_and_keep_self(tmp_path):
+    """Wave 2B: --anon redacts Hero, scoreboard, division mates, killers, chat, and DBIDs."""
+    r148 = _require_replay("148.wowsreplay")
+    with open(r148, "rb") as fp:
+        info_148 = ReplayParser(fp).get_info()
+
+    real_data = parse_replay_report(r148, replay_info=info_148)
+    anon_data = parse_replay_report(
+        r148,
+        replay_info=info_148,
+        options=report.ReportOptions(lang="en", anon=True, anon_keep_self=False),
+    )
+    keep_self_data = parse_replay_report(
+        r148,
+        replay_info=info_148,
+        options=report.ReportOptions(lang="en", anon=True, anon_keep_self=True),
+    )
+
+    real_humans = [p for p in real_data["players"] if not p["is_bot"]]
+    real_names = {p["name"] for p in real_humans if p["name"]}
+    real_clans = {p["clan"] for p in real_humans if p["clan"]}
+    assert real_data["owner"]["name"] in real_names
+    assert len(real_data["owner"]["division_members"]) >= 2
+
+    # Zero real human names or clans leaked anywhere in anon_data
+    ow_a = anon_data["owner"]
+    assert ow_a["name"].startswith("Player ")
+    assert ow_a["name"] not in real_names
+    assert ow_a["clan"] == "#" * len(real_data["owner"]["clan"])
+    assert ow_a["account_db_id"] == 0
+    assert ow_a["clan_id"] == 0
+    for mate in ow_a["division_members"]:
+        assert mate.startswith("Player ")
+        assert mate not in real_names
+
+    for p in anon_data["players"]:
+        if not p["is_bot"]:
+            assert p["name"].startswith("Player ")
+            assert p["name"] not in real_names
+            assert p["account_db_id"] == 0
+            assert p["clan_id"] == 0
+            if p["clan"]:
+                assert set(p["clan"]) == {"#"}
+                assert p["clan"] not in real_clans
+        if p["killer_name"]:
+            assert p["killer_name"] not in real_names
+        for dm in p["division_members"]:
+            assert dm not in real_names
+
+    for msg in anon_data["chat"]:
+        assert msg["player_name"] not in real_names
+        if msg["clan"]:
+            assert set(msg["clan"]) == {"#"}
+            assert msg["clan"] not in real_clans
+        for rn in real_names:
+            if len(rn) >= 3:
+                assert rn.lower() not in msg["message"].lower()
+
+    # --anon-keep-self preserves only owner's identity while redacting division mates & others
+    ow_ks = keep_self_data["owner"]
+    assert ow_ks["name"] == real_data["owner"]["name"]
+    assert ow_ks["clan"] == real_data["owner"]["clan"]
+    assert ow_ks["account_db_id"] == real_data["owner"]["account_db_id"]
+    other_mates = [m for m in ow_ks["division_members"] if m != ow_ks["name"]]
+    assert other_mates and all(m.startswith("Player ") for m in other_mates)
+
+    out_anon = str(tmp_path / "anon_148.png")
+    render_battle_report_card(anon_data, out_anon, compact_ops=True)
+    with Image.open(out_anon) as im:
+        assert im.mode == "RGB" and im.width == 2400
+
+
+@pytest.mark.unit
+def test_dual_layer_timeline_helpers_and_unique_triggers_hook(tmp_path):
+    """Wave 2B: verify HP_CARD_H==390, >=28px event scheduler, 60s DPM buckets & Wave 2C hook."""
+    from renderer.report.cards.timeline import (
+        _compute_60s_buckets,
+        _schedule_non_overlapping_events,
+    )
+    from renderer.report.extractor import _collect_owner_unique_triggers
+    from renderer.report.theme import CHAT_MIN_H, HP_CARD_H, LEFT_CARD_H
+
+    assert HP_CARD_H == 390
+    assert HP_CARD_H + 18 + CHAT_MIN_H == LEFT_CARD_H
+
+    # Event anti-overlap spacing >= 28px prefers higher priority events
+    scheduled = _schedule_non_overlapping_events(
+        [
+            {"kind": "cap", "x": 100, "priority": 70},
+            {"kind": "ach", "x": 112, "priority": 100},
+            {"kind": "fb", "x": 125, "priority": 90},
+            {"kind": "cap", "x": 145, "priority": 70},
+        ],
+        min_gap=28,
+    )
+    assert [e["kind"] for e in scheduled] == ["ach", "cap"]
+    assert scheduled[1]["x"] - scheduled[0]["x"] >= 28
+
+    # 60s DPM buckets
+    buckets = _compute_60s_buckets(
+        [(0, 0.0), (60, 30000.0), (120, 120000.0), (180, 150000.0)], 0, 180
+    )
+    assert len(buckets) == 3
+    assert buckets[1][2] == pytest.approx(90000.0)
+    assert buckets[1][3] == pytest.approx(90000.0)
+
+    # Wave 2C evt_unique_triggers hook: missing attribute is a silent no-op; present triggers parse
+    out_empty: list = []
+    _collect_owner_unique_triggers(SimpleNamespace(), 10, {1, 2}, out_empty)
+    assert out_empty == []
+
+    out_hit: list = []
+    _collect_owner_unique_triggers(
+        SimpleNamespace(evt_unique_triggers=((1, 4278190080), (999, 111))),
+        120,
+        {1, 2},
+        out_hit,
+    )
+    assert out_hit == [{"time_sec": 120, "skill_id": 4278190080}]

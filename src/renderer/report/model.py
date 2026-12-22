@@ -243,40 +243,18 @@ RIBBON_ORDER: list[str] = [
 
 
 def resolve_map_title(map_code: str, lang: str = i18n.DEFAULT_LANG) -> str:
-    """Resolves localized map title via i18n (with curated truth-table fallback)."""
-    norm = i18n.normalize_lang(lang)
-    if norm == "zh" and map_code in MAP_NAMES:
-        return MAP_NAMES[map_code]
-    return i18n.map_name(map_code, norm)
+    """Resolves localized map title via offline i18n catalogs."""
+    return i18n.map_name(map_code, i18n.normalize_lang(lang))
 
 
 def resolve_scenario_title(scenario_code: str, lang: str = i18n.DEFAULT_LANG) -> str:
-    """Resolves localized scenario title via curated truth table + i18n."""
-    norm = i18n.normalize_lang(lang)
-    if not scenario_code:
-        return i18n.t("scenario.standard", norm)
-    low = scenario_code.lower()
-    if norm == "zh":
-        if scenario_code in SCENARIO_NAMES:
-            return SCENARIO_NAMES[scenario_code]
-        if low in SCENARIO_NAMES:
-            return SCENARIO_NAMES[low]
-    elif norm == "en" and low in _SCENARIO_EN_EXTRA:
-        return _SCENARIO_EN_EXTRA[low]
-    return i18n.scenario_name(scenario_code, norm)
+    """Resolves localized scenario title via offline i18n catalogs."""
+    return i18n.scenario_name(scenario_code, i18n.normalize_lang(lang))
 
 
 def resolve_achievement_title(ach_code: str, lang: str = i18n.DEFAULT_LANG) -> str:
-    """Resolves localized achievement name via curated truth table + i18n."""
-    if not ach_code:
-        return ""
-    norm = i18n.normalize_lang(lang)
-    code_up = ach_code.upper()
-    if code_up.startswith("IDS_ACHIEVEMENT_"):
-        code_up = code_up[len("IDS_ACHIEVEMENT_") :]
-    if norm == "zh" and code_up in ACHIEVEMENT_NAMES:
-        return ACHIEVEMENT_NAMES[code_up]
-    return i18n.achievement_name(code_up, norm)
+    """Resolves localized achievement name via offline i18n catalogs."""
+    return i18n.achievement_name(ach_code, i18n.normalize_lang(lang))
 
 
 def resolve_ids_string(raw: str, lang: str = i18n.DEFAULT_LANG) -> str:
@@ -284,17 +262,30 @@ def resolve_ids_string(raw: str, lang: str = i18n.DEFAULT_LANG) -> str:
     if not raw or not raw.startswith("IDS_"):
         return raw
     norm = i18n.normalize_lang(lang)
-    game_cat = i18n.load_game_catalog(norm)
-    for section in ("maps", "scenarios", "achievements", "tasks"):
-        sec = game_cat.get(section, {})
-        if raw in sec:
-            return sec[raw]
-    ships_cat = i18n.load_ships_catalog(norm)
-    if raw in ships_cat:
-        return ships_cat[raw]
+    if raw.startswith("IDS_BATTLE_TASK_TEXT_"):
+        return i18n.task_name(raw, norm, fallback=raw)
+    if raw.startswith("IDS_SPACES/"):
+        return i18n.map_name(raw[len("IDS_SPACES/"):], norm)
+    if raw.startswith("IDS_SCENARIO_"):
+        return i18n.scenario_name(raw[len("IDS_SCENARIO_"):], norm)
+    if raw.startswith("IDS_ACHIEVEMENT_"):
+        return i18n.achievement_name(raw, norm)
+
+    langs_to_try = (norm, "en") if norm != "en" else ("en",)
     bare = raw[4:]
-    if bare in ships_cat:
-        return ships_cat[bare]
+    for cur_lang in langs_to_try:
+        game_cat = i18n.load_game_catalog(cur_lang)
+        for section in ("maps", "scenarios", "achievements", "tasks"):
+            sec = game_cat.get(section, {})
+            if raw in sec:
+                return sec[raw]
+            if bare in sec:
+                return sec[bare]
+        ships_cat = i18n.load_ships_catalog(cur_lang)
+        if raw in ships_cat:
+            return ships_cat[raw]
+        if bare in ships_cat:
+            return ships_cat[bare]
     return raw
 
 

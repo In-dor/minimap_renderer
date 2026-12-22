@@ -152,19 +152,40 @@ def scenario_name(scenario_code: str, lang: str = DEFAULT_LANG) -> str:
 
     low = scenario_code.lower()
 
-    # 1. Generated game catalog for target language
-    game_scenarios = load_game_catalog(norm).get("scenarios", {})
-    for cand in (scenario_code, low, f"IDS_SCENARIO_{scenario_code.upper()}"):
-        if cand in game_scenarios:
-            return game_scenarios[cand]
-
-    # 2. Built-in ui_{lang}.json scenario entries
+    # 1. Built-in curated ui_{lang}.json scenario entries (preserves specific labels e.g. 3 Caps)
     ui_cat = load_ui_catalog(norm)
     for cand in (f"scenario.{scenario_code}", f"scenario.{low}"):
         if cand in ui_cat:
             return ui_cat[cand]
 
-    # 3. Keyword heuristics for versioned scenario variants
+    # 2. Generated game catalog for target language
+    game_scenarios = load_game_catalog(norm).get("scenarios", {})
+    for cand in (
+        scenario_code,
+        low,
+        scenario_code.upper(),
+        f"IDS_SCENARIO_{scenario_code.upper()}",
+    ):
+        if cand in game_scenarios:
+            return game_scenarios[cand]
+
+    # 3. English exact lookup before generic heuristics (for known operation/event scenarios)
+    if norm != "en":
+        en_ui = load_ui_catalog("en")
+        for cand in (f"scenario.{scenario_code}", f"scenario.{low}"):
+            if cand in en_ui:
+                return en_ui[cand]
+        en_scenarios = load_game_catalog("en").get("scenarios", {})
+        for cand in (
+            scenario_code,
+            low,
+            scenario_code.upper(),
+            f"IDS_SCENARIO_{scenario_code.upper()}",
+        ):
+            if cand in en_scenarios:
+                return en_scenarios[cand]
+
+    # 4. Keyword heuristics for versioned/unseen scenario variants
     if "ww2_operation" in low or low.startswith("pcvo") or "_op_" in low:
         return t("scenario.operation_generic", norm)
     if "domination" in low:
@@ -177,17 +198,6 @@ def scenario_name(scenario_code: str, lang: str = DEFAULT_LANG) -> str:
         return t("scenario.epicenter", norm)
     if "airship" in low:
         return t("scenario.airship", norm)
-
-    # 4. English fallback
-    if norm != "en":
-        en_scenarios = load_game_catalog("en").get("scenarios", {})
-        for cand in (scenario_code, low, f"IDS_SCENARIO_{scenario_code.upper()}"):
-            if cand in en_scenarios:
-                return en_scenarios[cand]
-        en_ui = load_ui_catalog("en")
-        for cand in (f"scenario.{scenario_code}", f"scenario.{low}"):
-            if cand in en_ui:
-                return en_ui[cand]
 
     return scenario_code
 

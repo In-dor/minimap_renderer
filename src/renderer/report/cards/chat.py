@@ -65,11 +65,7 @@ def compute_chat_layout(
         div_font = None
         div_w = 0
         if speaker_p and speaker_p.get("division_num", 0) > 0:
-            div_tag = (
-                f"[队{speaker_p['division_num']}] "
-                if lang == "zh"
-                else f"[D{speaker_p['division_num']}] "
-            )
+            div_tag = i18n.t("report.div_tag_chat", lang, num=speaker_p["division_num"])
             div_font = assets.font(13, div_tag)
             div_w = ui_common.text_width(div_tag, div_font)
             sx_offset += div_w
@@ -83,18 +79,18 @@ def compute_chat_layout(
             clan_w = ui_common.text_width(clan_tag_str, clan_font)
             sx_offset += clan_w
 
-        raw_pname = f"{item.get('player_name', '')}"
-        name_font = assets.font(14, raw_pname)
-        max_name_w = min(160, max(60, col_w - sx_offset - 220))
-        p_name_str = ui_common.fit_text_ellipsis(raw_pname, name_font, max_name_w)
-        name_w = ui_common.text_width(p_name_str, name_font)
-        sx_offset += name_w
-
         s_ship = item.get("ship_name") or (speaker_p.get("ship_name") if speaker_p else "")
         ship_tag = f" ({s_ship}): " if s_ship else ": "
         ship_font = assets.font(13, ship_tag)
         ship_w = ui_common.text_width(ship_tag, ship_font)
-        sx_offset += ship_w
+
+        # Guarantee first message line keeps >=220px breathing room across all 4 languages
+        raw_pname = f"{item.get('player_name', '')}"
+        name_font = assets.font(14, raw_pname)
+        max_name_w = min(160, max(54, col_w - sx_offset - ship_w - 232))
+        p_name_str = ui_common.fit_text_ellipsis(raw_pname, name_font, max_name_w)
+        name_w = ui_common.text_width(p_name_str, name_font)
+        sx_offset += name_w + ship_w
 
         msg_txt = item.get("message", "")
         msg_font = assets.font(14, msg_txt)
@@ -237,11 +233,7 @@ def render_chat_card(
     )
 
     draw = ImageDraw.Draw(base_img)
-    title_str = (
-        f"战局通讯与战术无线电日志 (共 {len(chat_list)} 条)"
-        if lang == "zh"
-        else f"{i18n.t('report.chat_title', lang)} ({len(chat_list)})"
-    )
+    title_str = i18n.t("report.chat_header", lang, count=len(chat_list))
     draw.text(
         (card_x + 22, card_y + 11),
         title_str,
@@ -284,7 +276,7 @@ def render_chat_card(
     cur_y = card_y + header_h + 14
 
     for row_idx, i in enumerate(range(0, len(rendered_items), 2)):
-        pair = rendered_items[i : i + 2]
+        pair = rendered_items[i:i + 2]
         row_h = layout_plan.row_heights[row_idx]
         for col_idx, ri in enumerate(pair):
             start_cx = col_left_x if col_idx == 0 else col_right_x

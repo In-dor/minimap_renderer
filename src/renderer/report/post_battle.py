@@ -20,7 +20,7 @@ def _safe_int(row: Any, idx: int, default: int = 0) -> int:
     if isinstance(row, list | tuple) and 0 <= idx < len(row):
         val = row[idx]
         if _is_number(val):
-            return int(val)
+            return int(round(float(val)))
     return default
 
 
@@ -192,6 +192,20 @@ class PostBattleAccessor:
         duration = int(round(float(cl[8]))) if _is_number(cl[8]) and float(cl[8]) >= 0 else None
         return (winner, reason, duration)
 
+    def operation_tasks(self) -> list[dict[str, Any]]:
+        """Extracts HUD-visible active Operation tasks from ``commonList[14]['tasks']``."""
+        cl = self._common_list
+        if len(cl) <= 14 or not isinstance(cl[14], dict):
+            return []
+        raw_tasks = cl[14].get("tasks")
+        if not isinstance(raw_tasks, list):
+            return []
+        return [
+            t
+            for t in raw_tasks
+            if isinstance(t, dict) and t.get("showOnHUD") == 1 and t.get("status", 0) != 0
+        ]
+
     def _find_d_idx(self) -> int | None:
         rows = [r for r in self._pub.values() if isinstance(r, list | tuple)]
         if not rows:
@@ -257,6 +271,16 @@ class PostBattleAccessor:
                 + _safe_float(p_data, d_idx + 12 + stat_shift, 0.0)
                 + _safe_float(p_data, d_idx + 13 + stat_shift, 0.0)
             )
+            dist_raw = _safe_float(p_data, 23, 0.0)
+            distance_km = dist_raw if 0.0 <= dist_raw <= 500.0 else 0.0
+            # Personal capture/defense points sit at d_idx+9+shift / d_idx+10+shift
+            # (never d_idx+15/16 which are team-wide totals).
+            cap_pts = max(0, _safe_int(p_data, d_idx + 9 + stat_shift, 0))
+            def_pts = max(0, _safe_int(p_data, d_idx + 10 + stat_shift, 0))
+            main_shots = sum(max(0, _safe_int(p_data, idx_s, 0)) for idx_s in (35, 36, 37))
+            secondary_shots = sum(max(0, _safe_int(p_data, idx_s, 0)) for idx_s in (38, 39, 40))
+            spotted_count = max(0, _safe_int(p_data, d_idx + ribbon_base + 19, 0))
+
             p_stat = {
                 "account_dbid": dbid,
                 "name": disp_n,
@@ -268,10 +292,15 @@ class PostBattleAccessor:
                 "death_reason": _safe_int(p_data, d_idx + 5, 0),
                 "spotting_damage": _safe_int(p_data, d_idx + 7 + stat_shift, 0),
                 "potential_damage": max(0, int(round(pot_raw))),
+                "capture_points": cap_pts,
+                "defense_points": def_pts,
+                "main_shots": main_shots,
+                "secondary_shots": secondary_shots,
+                "spotted_count": spotted_count,
                 "is_alive_end": _safe_bool(p_data, 21),
                 "remaining_hp": _safe_int(p_data, 20, 0),
                 "survival_time": _safe_float(p_data, 22, 0.0),
-                "distance_km": _safe_float(p_data, 23, 0.0),
+                "distance_km": distance_km,
                 "frags": _safe_int(p_data, 32, 0),
                 "planes_killed": planes_killed,
             }
