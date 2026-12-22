@@ -1,3 +1,89 @@
 [build-system]
 requires = ["setuptools>=65.2.0", "wheel"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "minimap-renderer"
+version = "0.11.8.1"
+description = "Minimap Renderer parses World of Warships replays to create a timelapse video and 2.4K battle report."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "notyourfather" },
+    { name = "trackpad" },
+]
+maintainers = [
+    { name = "In-dor" },
+]
+keywords = ["minimap", "renderer", "worldofwarships", "wows", "replay"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+]
+dependencies = [
+    "imageio-ffmpeg>=0.6.0,<1",
+    "lxml>=4.9.1,<7",
+    "numpy>=1.23.2,<3",
+    "Pillow>=9.2,<13",
+    "pycryptodomex>=3.15.0,<4",
+    "tqdm>=4.64.0,<5",
+]
+
+[project.urls]
+Homepage = "https://github.com/In-dor/minimap_renderer"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.1.2",
+    "pytest-cov>=3.0.0",
+    "ruff>=0.8.0",
+    "build>=1.2.0",
+]
+codegen = [
+    "polib>=1.1.1",
+]
+
+[project.scripts]
+minimap-renderer = "renderer.cli:main"
+wows-minimap = "renderer.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["render", "replay_parser"]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = true
+
+[tool.setuptools.package-data]
+"*" = ["*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: fast pure-memory unit tests (no replay I/O or ffmpeg)",
+    "slow: full replay parsing/rendering E2E regression tests",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = [
+    "src/renderer/versions",
+    "src/replay_unpack/clients/wows/versions",
+    "tools",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E203"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/renderer/layers/__init__.py" = ["F401"]

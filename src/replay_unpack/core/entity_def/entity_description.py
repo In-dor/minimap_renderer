@@ -37,20 +37,6 @@ class EntityMethod:
             return INFINITY + self._variable_header_size
         return size + self._variable_header_size
 
-    def _get_header_size_from_section(self, section: etree.ElementBase):
-        """
-        E.g.
-        <onEnterPreBattle>
-            <Arg>BLOB</Arg>
-            <VariableLengthHeaderSize>
-                <WarnLevel>none</WarnLevel>
-            </VariableLengthHeaderSize>
-        </onEnterPreBattle>
-        """
-        if section.find('VariableLengthHeaderSize'):
-            return int(section.find('VariableLengthHeaderSize').text.strip())
-        return None
-
     @classmethod
     def from_section(cls, section: etree.ElementBase, alias):
         args = []
@@ -91,7 +77,7 @@ class EntityMethod:
 class MethodDescriptions:
     def __init__(self):
         self._internal_index = []
-        self._methods_by_name: Dict[EntityMethod] = {}
+        self._methods_by_name: dict[str, EntityMethod] = {}
 
     def parse(self, section: etree.ElementBase, alias):
         for method in section:

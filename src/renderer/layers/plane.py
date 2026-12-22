@@ -135,6 +135,6 @@ class LayerPlaneBase(LayerBase):
         if purpose == 1:
             icon_px = np.array(icon)
             icon_px[icon_px[:, :, 3] == 255, 3] = 64
-            icon = Image.fromarray(icon_px, mode="RGBA")
+            icon = Image.fromarray(icon_px)
 
         return icon

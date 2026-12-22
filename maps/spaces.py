@@ -82,18 +82,19 @@ if __name__ == "__main__":
             except OSError:
                 LOGGER.info(f"Error at removing file: {file_to_rm}")
 
-        minimap_img = Image.open(os.path.join(root, "minimap.png"))
+        with Image.open(os.path.join(root, "minimap.png")) as minimap_img:
+            minimap_w, minimap_h = minimap_img.size
 
-        with open(os.path.join(root, "space.settings"), "r") as reader:
+        with open(os.path.join(root, "space.settings"), "rb") as reader:
             space_settings = etree.fromstring(
                 reader.read(), parser=None)
             space_w, space_h = get_map_size(space_settings)
             space_w, space_h = map(round, (space_w, space_h))
 
-        scaling_w = minimap_img.width / space_w
-        scaling_h = minimap_img.height / space_h
+        scaling_w = minimap_w / space_w
+        scaling_h = minimap_h / space_h
 
-        spaces_data[base_dir] = (minimap_img.width, space_w, scaling_w)
+        spaces_data[base_dir] = (minimap_w, space_w, scaling_w)
 
         with open(os.path.join(root, "__init__.py"), "w") as f:
             pass

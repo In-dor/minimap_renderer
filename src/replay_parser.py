@@ -6,7 +6,7 @@ import json
 import struct
 import zlib
 
-from replay_unpack.clients import wot, wows
+from replay_unpack.clients import wows
 from replay_unpack.replay_reader import (
     ReplayReader,
     ReplayInfo,
@@ -115,24 +115,14 @@ class ReplayParser(object):
         )
 
     def _get_hidden_data(self, replay: ReplayInfo):
-        if replay.game == "wot":
-            # 'World of Tanks v.1.8.0.2 #252'
-            version = ".".join(
-                replay.engine_data.get("clientVersionFromXml")
-                .replace("World of Tanks v.", "")
-                .replace(" ", ".")
-                .replace("#", "")
-                .split(".")[:3]
-            )
-            player = wot.ReplayPlayer(version)
-        elif replay.game == "wows":
+        if replay.game == "wows":
             player = wows.ReplayPlayer(
                 replay.engine_data.get("clientVersionFromXml")
                 .replace(" ", "")
                 .split(",")
             )
         else:
-            raise NotImplementedError
+            raise NotImplementedError(f"Unsupported replay game: {replay.game}")
 
         if self._raw_data_output:
             with open(self._raw_data_output, "wb") as fp:

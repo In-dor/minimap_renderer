@@ -217,7 +217,6 @@ def getEquidistantPoints(
     Returns:
         _type_: An iterator the iterates the points between 1 & 2.
     """
-    return zip(
-        np.round(np.linspace(p1[0], p2[0], parts + 1)),
-        np.round(np.linspace(p1[1], p2[1], parts + 1)),
-    )
+    xs = np.round(np.linspace(p1[0], p2[0], parts + 1)).astype(int).tolist()
+    ys = np.round(np.linspace(p1[1], p2[1], parts + 1)).astype(int).tolist()
+    return zip(xs, ys)

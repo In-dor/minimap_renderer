@@ -116,7 +116,7 @@ class LayerSmokeBase(LayerBase):
         ring_arr = np.array(ring_img)
         inner_arr = np.array(inner_mask)
         ring_arr[:, :, 3] = np.where(inner_arr > 128, 0, ring_arr[:, :, 3])
-        ring_clean = Image.fromarray(ring_arr, mode="RGBA")
+        ring_clean = Image.fromarray(ring_arr)
 
         base_hi = Image.new("RGBA", (aw, ah), (0, 0, 0, 0))
         mist_layer = Image.new("RGBA", (aw, ah), (220, 232, 245, 34))  # #dce8f522

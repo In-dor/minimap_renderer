@@ -1,10 +1,13 @@
+from pathlib import Path
 import pytest
-import pickle
 
 from renderer.render import Renderer
-from src.replay_parser import ReplayParser
+from replay_parser import ReplayParser
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "file",
     [
@@ -46,6 +49,8 @@ from src.replay_parser import ReplayParser
         "replays/145.wowsreplay",
         "replays/146.wowsreplay",
         "replays/147.wowsreplay",
+        "replays/1471-1.wowsreplay",
+        "replays/1471-2.wowsreplay",
         "replays/148.wowsreplay",
         "replays/149.wowsreplay",
         "replays/1410.wowsreplay",
@@ -58,8 +63,12 @@ from src.replay_parser import ReplayParser
         "replays/languages.wowsreplay",
     ],
 )
-def test_all(file):
-    with open(file, "rb") as f:
+def test_all(file, tmp_path):
+    replay_path = REPO_ROOT / file
+    assert replay_path.exists(), f"Replay fixture missing: {replay_path}"
+
+    out_video = tmp_path / f"{replay_path.stem}.mp4"
+    with replay_path.open("rb") as f:
         replay_info = ReplayParser(
             f, strict=True, raw_data_output=False
         ).get_info()
@@ -68,7 +77,10 @@ def test_all(file):
             replay_info["hidden"]["replay_data"],
             logs=True,
             enable_chat=True,
-            use_tqdm=True,
+            use_tqdm=False,
         )
         renderer.get_player_build()
-        renderer.start("minimap.mp4")
+        renderer.start(str(out_video))
+
+    assert out_video.exists()
+    assert out_video.stat().st_size > 0

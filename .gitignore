@@ -162,12 +162,17 @@ cython_debug/
 code_testing/
 *.mp4
 *.txt
-/*.dat
+*.dat
 /*.json
 /*.png
-!requirements.txt
 *.csv
 /scratch
 .coveragerc
 /replays/team*.wowsreplay
 wowsunpack.exe
+
+# Local extracted WoWS data & workspace-only tooling
+/resources/
+/generated/
+/maps/spaces/
+.kilo/

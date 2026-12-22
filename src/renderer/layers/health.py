@@ -132,7 +132,8 @@ class LayerHealthBase(LayerBase):
         ships = self._replay_data.events[game_time].evt_vehicle
         ship = ships[self._player.ship_id]
         ability = self._abilities[self._player.ship_params_id]
-        per = ship.health / self._player.max_health
+        max_health = max(1, self._player.max_health)
+        per = max(0.0, min(1.0, ship.health / max_health))
         info = self._ships[self._player.ship_params_id]
 
         self._prepare_bars()
@@ -152,10 +153,11 @@ class LayerHealthBase(LayerBase):
         if ship.is_alive:
             mask_hp_img = Image.new(fg_bar.mode, fg_bar.size)
             mask_hp_img_w = mask_hp_img.width * per
-            mask_hp_draw = ImageDraw.Draw(mask_hp_img)
-            mask_hp_draw.rectangle(
-                ((0, 0), (mask_hp_img_w, mask_hp_img.width)), fill="black"
-            )
+            if mask_hp_img_w > 0:
+                mask_hp_draw = ImageDraw.Draw(mask_hp_img)
+                mask_hp_draw.rectangle(
+                    ((0, 0), (mask_hp_img_w, mask_hp_img.height)), fill="black"
+                )
 
             if regen := ship.consumables_state.get(8, None):
                 try:
@@ -186,18 +188,20 @@ class LayerHealthBase(LayerBase):
                                 else maxHeal
                             )
 
-                            per_limit = (
-                                canHeal + ship.health
-                            ) / self._player.max_health
+                            per_limit = max(
+                                0.0,
+                                min(1.0, (canHeal + ship.health) / max_health),
+                            )
 
                             regen_bar_img = self._regen_bar_gray
                             mask_regen_img = Image.new(fg_bar.mode, fg_bar.size)
                             mask_regen_img_w = mask_regen_img.width * per_limit
-                            mask_regen_draw = ImageDraw.Draw(mask_regen_img)
-                            mask_regen_draw.rectangle(
-                                ((0, 0), (mask_regen_img_w, mask_regen_img.width)),
-                                fill="black",
-                            )
+                            if mask_regen_img_w > 0:
+                                mask_regen_draw = ImageDraw.Draw(mask_regen_img)
+                                mask_regen_draw.rectangle(
+                                    ((0, 0), (mask_regen_img_w, mask_regen_img.height)),
+                                    fill="black",
+                                )
 
                             bg_bar.paste(regen_bar_img, mask=mask_regen_img)
             bg_bar.paste(hp_bar_img, mask=mask_hp_img)

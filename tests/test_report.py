@@ -13,16 +13,19 @@ from renderer.report import (
     render_battle_report_card,
 )
 
-REPLAY_DIR = os.path.join(os.path.dirname(__file__), "..", "replays")
+REPLAY_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "replays"))
 DEFAULT_REPLAY_PATH = os.path.join(REPLAY_DIR, "1511.wowsreplay")
-CUSTOM_REPLAY_PATH = r"F:\[工具]\minimap_renderer\20260907_123622_PWSB010-Thor_58_RidgeNew.wowsreplay"
-REPLAY_PATH = CUSTOM_REPLAY_PATH if os.path.exists(CUSTOM_REPLAY_PATH) else DEFAULT_REPLAY_PATH
+
+
+def _require_replay(filename: str) -> str:
+    path = os.path.join(REPLAY_DIR, filename)
+    assert os.path.exists(path), f"Required replay fixture not found: {path}"
+    return path
 
 
 def test_parse_replay_report():
-    if not os.path.exists(REPLAY_PATH):
-        pytest.skip("Test replay file not found")
-    data = parse_replay_report(REPLAY_PATH)
+    replay_path = _require_replay("1511.wowsreplay")
+    data = parse_replay_report(replay_path)
     assert data["has_post_battle"] is True
     assert "owner" in data
     assert data["owner"]["name"] != ""
@@ -32,18 +35,15 @@ def test_parse_replay_report():
 
 
 def test_generate_battle_report(tmp_path):
-    if not os.path.exists(REPLAY_PATH):
-        pytest.skip("Test replay file not found")
+    replay_path = _require_replay("1511.wowsreplay")
     out_file = str(tmp_path / "test_report.png")
-    result = generate_battle_report(REPLAY_PATH, out_file)
+    result = generate_battle_report(replay_path, out_file)
     assert os.path.exists(result)
     assert os.path.getsize(result) > 100000
 
 
 def test_single_pass_replay_info_reuse_and_no_logging_side_effect(tmp_path, monkeypatch):
-    rpath = os.path.join(REPLAY_DIR, "1590.wowsreplay")
-    if not os.path.exists(rpath):
-        pytest.skip("1590.wowsreplay not found")
+    rpath = _require_replay("1590.wowsreplay")
 
     root_logger = logging.getLogger()
     orig_level = root_logger.level
@@ -88,9 +88,7 @@ def test_quick_commands_extraction_and_entity_nested_sub():
     assert len(Entity._nested_properties_subscription["TestEntityB_state.hp"]) == 1
     Entity.clear_subscriptions()
 
-    r1510 = os.path.join(REPLAY_DIR, "1510.wowsreplay")
-    if not os.path.exists(r1510):
-        pytest.skip("1510.wowsreplay not found")
+    r1510 = _require_replay("1510.wowsreplay")
     data = parse_replay_report(r1510)
     quick_msgs = [c for c in data["chat"] if c.get("is_quick_cmd")]
     assert len(quick_msgs) >= 10
@@ -101,9 +99,7 @@ def test_quick_commands_extraction_and_entity_nested_sub():
 
 
 def test_operation_mode_multi_ship_layout(tmp_path):
-    r_op = os.path.join(REPLAY_DIR, "1410_operation.wowsreplay")
-    if not os.path.exists(r_op):
-        pytest.skip("1410_operation.wowsreplay not found")
+    r_op = _require_replay("1410_operation.wowsreplay")
 
     data = parse_replay_report(r_op)
     allies = [p for p in data["players"] if p["team_id"] == data["owner"]["team_id"]]
@@ -129,9 +125,7 @@ def test_multilingual_cjk_and_latin_extended_fonts(tmp_path):
     assert _select_font_path_for_text("战斗胜利").endswith("warhelios_bold_zh.ttf")
     assert _select_font_path_for_text("VIII BŁYSKAWICA '44").endswith("warhelios_bold.ttf")
 
-    r_lang = os.path.join(REPLAY_DIR, "languages.wowsreplay")
-    if not os.path.exists(r_lang):
-        pytest.skip("languages.wowsreplay not found")
+    r_lang = _require_replay("languages.wowsreplay")
     data = parse_replay_report(r_lang)
     msgs = [c["message"] for c in data["chat"]]
     for expected in ("TESTING LANGUAGES", "望帯宮祝", "藤シア進", "다만. 모든", "русский язык", "ภาษาไทย"):
@@ -145,9 +139,7 @@ def test_multilingual_cjk_and_latin_extended_fonts(tmp_path):
 
 
 def test_13_x_post_battle_stat_shift_consistency():
-    r137 = os.path.join(REPLAY_DIR, "137.wowsreplay")
-    if not os.path.exists(r137):
-        pytest.skip("137.wowsreplay not found")
+    r137 = _require_replay("137.wowsreplay")
     data = parse_replay_report(r137)
     assert data["has_post_battle"] is True
     owner_row = next(p for p in data["players"] if p["is_owner"])

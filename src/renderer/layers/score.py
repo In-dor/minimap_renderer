@@ -95,7 +95,7 @@ class LayerScoreBase(LayerBase):
         if not is_alive:
             arr = np.array(icon)
             arr[:, :, 3] = (arr[:, :, 3].astype(np.float32) * 0.30).astype(np.uint8)
-            icon = Image.fromarray(arr, mode="RGBA")
+            icon = Image.fromarray(arr)
         self._ship_icon_cache[key] = icon
         return icon
 
@@ -232,9 +232,12 @@ class LayerScoreBase(LayerBase):
         x3 = mid + space_width / 2
         x4 = base.width - margin
         draw.rectangle(((x3, y1), (x4, y2)), outline=COLORS_NORMAL[1])
-        a1 = margin + (x2 * per1) - (margin * per1)
+        a1 = min(x2, max(x1, margin + (x2 * per1) - (margin * per1)))
         draw.rectangle(((a1, y1), (x2, y2)), fill=COLORS_NORMAL[0])
-        a4 = x4 - (base.width / 2 - space_width / 2) * per2 + (margin * per2)
+        a4 = max(
+            x3,
+            min(x4, x4 - (base.width / 2 - space_width / 2) * per2 + (margin * per2)),
+        )
         draw.rectangle(((x3, y1), (a4, y2)), fill=COLORS_NORMAL[1])
 
         if self._green_tag:
