@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minimap-renderer"
-version = "0.11.8.1"
+version = "1.0.0"
 description = "Minimap Renderer parses World of Warships replays to create a timelapse video and 2.4K battle report."
 readme = "README.md"
 license = { file = "LICENSE" }
