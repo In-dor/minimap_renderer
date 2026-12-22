@@ -1,12 +1,14 @@
-from typing import Optional
+from collections import deque
 from math import ceil, floor
+from typing import Optional
+
+from PIL import Image, ImageColor, ImageDraw
 from renderer.base import LayerBase
 from renderer.const import COLORS_NORMAL
-from ..data import ReplayData
 from renderer.render import Renderer
 from renderer.utils import flip_y, getEquidistantPoints
 
-from PIL import ImageDraw, Image, ImageColor
+from ..data import ReplayData
 
 
 SHELL_COLORS = {
@@ -19,11 +21,7 @@ OPAQUE_SHELL_COLORS = {k: (*v, 255) for k, v in SHELL_COLORS.items()}
 
 
 class LayerShotBase(LayerBase):
-    """The class that handles/draws artillery shots.
-
-    Args:
-        LayerBase (_type_): _description_
-    """
+    """The class that handles/draws artillery shots."""
 
     def __init__(
         self,
@@ -31,17 +29,12 @@ class LayerShotBase(LayerBase):
         replay_data: Optional[ReplayData] = None,
         color: Optional[str] = None,
     ):
-        """Initilizes this class.
-
-        Args:
-            renderer (Renderer): The renderer.
-        """
         self._renderer = renderer
         self._replay_data = (
             replay_data if replay_data else self._renderer.replay_data
         )
         self._color = color
-        self._projectiles: dict[int, list] = {}
+        self._projectiles: dict[int, deque] = {}
         self._projectiles_data = self._renderer.resman.load_json(
             "projectiles.json"
         )
@@ -75,52 +68,61 @@ class LayerShotBase(LayerBase):
         self._projectile_phase: dict[int, float] = {}
 
     def draw(self, game_time: int, image: Image.Image):
-        """Draws the shots directly to the image via ImageDraw.
-
-        Args:
-            game_time (int): The game time.
-            draw (ImageDraw.ImageDraw): Draw.
-        """
+        """Draws artillery shells onto the minimap image."""
         events = self._replay_data.events
 
         if not events[game_time].evt_shot and not self._projectiles:
             return
 
         for shot in events[game_time].evt_shot:
-            result = getEquidistantPoints(
-                flip_y(shot.origin),
-                flip_y(shot.destination),
-                shot.t_time,
+            parts = max(1, int(shot.t_time))
+            pts = list(
+                getEquidistantPoints(
+                    flip_y(shot.origin),
+                    flip_y(shot.destination),
+                    parts,
+                )
             )
-            p = self._projectiles.setdefault(shot.shot_id, [])
-            prev_x, prev_y = self._renderer.get_scaled(shot.origin)
+            if len(pts) < 2:
+                continue
 
-            for (x, y) in result:
-                x, y = self._renderer.get_scaled((x, y), False)
+            p = self._projectiles.setdefault(shot.shot_id, deque())
+            prev_x, prev_y = self._renderer.get_scaled(pts[0], False)
+
+            # Skip pts[0] so we never emit a zero-length (origin, origin) first segment.
+            for x, y in pts[1:]:
+                sx, sy = self._renderer.get_scaled((x, y), False)
                 p.append(
                     (
                         shot.owner_id,
                         shot.params_id,
-                        x,
-                        y,
-                        prev_x if prev_x is not None else x,
-                        prev_y if prev_y is not None else y,
+                        sx,
+                        sy,
+                        prev_x if prev_x is not None else sx,
+                        prev_y if prev_y is not None else sy,
                     )
                 )
-                prev_x, prev_y = x, y
+                prev_x, prev_y = sx, sy
 
         projectiles = []
 
         for sid in list(self._projectiles):
             path = self._projectiles.get(sid)
             if not path:
-                self._projectiles.pop(sid)
+                self._projectiles.pop(sid, None)
+                self._projectile_phase.pop(sid, None)
+                continue
+
+            # Final segment: render once and expire immediately (no 1-second impact freeze).
+            if len(path) == 1:
+                projectiles.append(path[0])
+                self._projectiles.pop(sid, None)
                 self._projectile_phase.pop(sid, None)
                 continue
 
             phase = self._projectile_phase.get(sid, 0.0)
             current = path[0]
-            following = path[1] if len(path) > 1 else current
+            following = path[1]
             projectile = current[:2] + tuple(
                 a + (b - a) * phase
                 for a, b in zip(current[2:], following[2:])
@@ -128,10 +130,14 @@ class LayerShotBase(LayerBase):
             projectiles.append(projectile)
 
             phase += self._renderer.frame_delta
-            while phase >= 1 and path:
-                path.pop(0)
-                phase -= 1
-            self._projectile_phase[sid] = phase
+            while phase >= 1.0 and path:
+                path.popleft()
+                phase -= 1.0
+            if not path:
+                self._projectiles.pop(sid, None)
+                self._projectile_phase.pop(sid, None)
+            else:
+                self._projectile_phase[sid] = phase
 
         projectiles.sort(
             key=lambda o: str(self._projectiles_data.get(o[1], "")),
@@ -144,8 +150,8 @@ class LayerShotBase(LayerBase):
         line_width = max(1, self._renderer.px(2))
         padding = line_width + 1
 
-        has_secondary = False
-        lines = []
+        opaque_lines = []
+        alpha_lines = []
 
         for projectile in projectiles:
             cid, params_id, cx, cy, px, py = projectile
@@ -164,61 +170,64 @@ class LayerShotBase(LayerBase):
                     rgb = self._relation_rgb.get(rel, self._relation_rgb[1])
 
                 if is_secondary:
-                    has_secondary = True
-                    color = (*rgb, 85)
+                    alpha_lines.append((cx, cy, px, py, (*rgb, 85)))
                 else:
-                    color = (*rgb, 255)
+                    opaque_lines.append((cx, cy, px, py, (*rgb, 255)))
             else:
                 shell_type = self._projectiles_data.get(params_id)
                 if not isinstance(shell_type, str) or shell_type not in SHELL_COLORS:
                     continue
                 if is_secondary:
-                    has_secondary = True
-                    color = SECONDARY_SHELL_COLORS[shell_type]
+                    alpha_lines.append(
+                        (cx, cy, px, py, SECONDARY_SHELL_COLORS[shell_type])
+                    )
                 else:
-                    color = OPAQUE_SHELL_COLORS[shell_type]
+                    opaque_lines.append(
+                        (cx, cy, px, py, OPAQUE_SHELL_COLORS[shell_type])
+                    )
 
-            lines.append((cx, cy, px, py, color))
+        # Secondary shells use tight local bbox alpha_composite; main shells draw directly.
+        if alpha_lines:
+            min_x = min_y = float("inf")
+            max_x = max_y = float("-inf")
+            for cx, cy, px, py, _ in alpha_lines:
+                if cx < min_x:
+                    min_x = cx
+                if px < min_x:
+                    min_x = px
+                if cx > max_x:
+                    max_x = cx
+                if px > max_x:
+                    max_x = px
+                if cy < min_y:
+                    min_y = cy
+                if py < min_y:
+                    min_y = py
+                if cy > max_y:
+                    max_y = cy
+                if py > max_y:
+                    max_y = py
 
-        if not lines:
-            return
+            left = max(0, floor(min_x) - padding)
+            top = max(0, floor(min_y) - padding)
+            right = min(image.width, ceil(max_x) + padding + 1)
+            bottom = min(image.height, ceil(max_y) + padding + 1)
+            if right > left and bottom > top:
+                base = Image.new("RGBA", (right - left, bottom - top))
+                draw_sec = ImageDraw.Draw(base)
+                for cx, cy, px, py, color in alpha_lines:
+                    draw_sec.line(
+                        [(cx - left, cy - top), (px - left, py - top)],
+                        fill=color,
+                        width=line_width,
+                    )
+                image.alpha_composite(base, (left, top))
 
-        if not has_secondary:
+        if opaque_lines:
             draw = ImageDraw.Draw(image)
-            for cx, cy, px, py, color in lines:
+            for cx, cy, px, py, color in opaque_lines:
                 draw.line(
                     [(cx, cy), (px, py)],
                     fill=color,
                     width=line_width,
                 )
-            return
-
-        min_x = min_y = float("inf")
-        max_x = max_y = float("-inf")
-        for cx, cy, px, py, _ in lines:
-            if cx < min_x: min_x = cx
-            if px < min_x: min_x = px
-            if cx > max_x: max_x = cx
-            if px > max_x: max_x = px
-            if cy < min_y: min_y = cy
-            if py < min_y: min_y = py
-            if cy > max_y: max_y = cy
-            if py > max_y: max_y = py
-
-        left = max(0, floor(min_x) - padding)
-        top = max(0, floor(min_y) - padding)
-        right = min(image.width, ceil(max_x) + padding + 1)
-        bottom = min(image.height, ceil(max_y) + padding + 1)
-
-        if right <= left or bottom <= top:
-            return
-
-        base = Image.new("RGBA", (right - left, bottom - top))
-        draw = ImageDraw.Draw(base)
-        for cx, cy, px, py, color in lines:
-            draw.line(
-                [(cx - left, cy - top), (px - left, py - top)],
-                fill=color,
-                width=line_width,
-            )
-        image.alpha_composite(base, (left, top))

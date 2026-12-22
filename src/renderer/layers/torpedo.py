@@ -1,19 +1,36 @@
-from renderer.base import LayerBase
-from renderer.const import COLORS_NORMAL
-from renderer.render import Renderer
-from renderer.utils import flip_y
-from PIL import Image, ImageDraw
+from dataclasses import dataclass
 from math import ceil, cos, degrees, floor, radians, sin
 from typing import Optional, Union
-from renderer.data import AcousticTorpedo, ReplayData, Torpedo
+
+from PIL import Image, ImageDraw
+from renderer.base import LayerBase
+from renderer.const import COLORS_NORMAL
+from renderer.data import AcousticTorpedo, ReplayData
+from renderer.render import Renderer
+from renderer.utils import flip_y
+
+DEFAULT_TORPEDO_MAX_RANGE_BW = 700.0
+TORPEDO_RANGE_MARGIN = 1.08
+TORPEDO_OOB_MARGIN_BW = 20.0
+
+
+@dataclass(slots=True)
+class _ActiveTorpedo:
+    owner_id: int
+    params_id: int
+    x: float
+    y: float
+    yaw: float
+    speed_bw: float
+    shot_id: int
+    max_range_bw: float
+    traveled_bw: float = 0.0
+    yaw_speed: float = 0.0
+    just_spawned: bool = True
 
 
 class LayerTorpedoBase(LayerBase):
-    """Class that handles/draws torpedoes to the minimap.
-
-    Args:
-        LayerBase (_type_): _description_
-    """
+    """Class that handles/draws torpedoes to the minimap."""
 
     def __init__(
         self,
@@ -21,17 +38,12 @@ class LayerTorpedoBase(LayerBase):
         replay_data: Optional[ReplayData] = None,
         color: Optional[str] = None,
     ):
-        """Initializes this class.
-
-        Args:
-            renderer (Renderer): _description_
-        """
         self._renderer = renderer
         self._replay_data = (
             replay_data if replay_data else self._renderer.replay_data
         )
         self._color = color
-        self._active_torpedoes: dict[int, Torpedo] = {}
+        self._active_torpedoes: dict[int, _ActiveTorpedo] = {}
         self._projectiles: dict = self._renderer.resman.load_json(
             "projectiles.json"
         )
@@ -42,6 +54,17 @@ class LayerTorpedoBase(LayerBase):
         self._hits: set[int] = set()
         self._acoustic_torpedo_buf: dict[int, AcousticTorpedo] = {}
         self._acoustic_ids: set[int] = set()
+
+    def _get_max_range_bw(self, params_id: int) -> float:
+        entry = self._projectiles.get(params_id)
+        if (
+            isinstance(entry, (list, tuple))
+            and len(entry) >= 2
+            and isinstance(entry[1], (int, float))
+            and entry[1] > 0
+        ):
+            return (float(entry[1]) / 0.03) * TORPEDO_RANGE_MARGIN
+        return DEFAULT_TORPEDO_MAX_RANGE_BW
 
     def _draw_torpedo_dot(
         self,
@@ -56,8 +79,10 @@ class LayerTorpedoBase(LayerBase):
         if is_acoustic:
             ring_r = radius + max(1, self._renderer.px(2))
             draw.ellipse(
-                [(x - ring_r - outline_w, y - ring_r - outline_w),
-                 (x + ring_r + outline_w, y + ring_r + outline_w)],
+                [
+                    (x - ring_r - outline_w, y - ring_r - outline_w),
+                    (x + ring_r + outline_w, y + ring_r + outline_w),
+                ],
                 fill=(8, 12, 18, 225),
             )
             draw.ellipse(
@@ -67,8 +92,10 @@ class LayerTorpedoBase(LayerBase):
             )
         else:
             draw.ellipse(
-                [(x - radius - outline_w, y - radius - outline_w),
-                 (x + radius + outline_w, y + radius + outline_w)],
+                [
+                    (x - radius - outline_w, y - radius - outline_w),
+                    (x + radius + outline_w, y + radius + outline_w),
+                ],
                 fill=(8, 12, 18, 220),
             )
         draw.ellipse(
@@ -76,17 +103,17 @@ class LayerTorpedoBase(LayerBase):
             fill=color,
         )
 
+    def _torpedo_color(self, relation: int) -> str:
+        if self._color:
+            return COLORS_NORMAL[0 if self._color == "green" else 1]
+        return COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
+
     def draw(
         self,
         game_time: int,
         draw_or_image: Union[ImageDraw.ImageDraw, Image.Image],
     ):
-        """This draws the torpedoes to the minimap.
-
-        Args:
-            game_time (int): The game time.
-            draw_or_image: ImageDraw or Image to draw onto.
-        """
+        """Draws the torpedoes to the minimap."""
         events = self._replay_data.events[game_time]
         self._hits.update(events.evt_hits)
 
@@ -99,73 +126,85 @@ class LayerTorpedoBase(LayerBase):
                 for hit in intersection:
                     self._active_torpedoes.pop(hit, None)
                     self._acoustic_ids.discard(hit)
+                    self._acoustic_torpedo_buf.pop(hit, None)
                 self._hits.difference_update(intersection)
 
-        self._acoustic_ids.update(events.evt_acoustic_torpedo.keys())
-
-        dots: list[tuple[int, int, str, bool]] = []
+        if events.evt_acoustic_torpedo:
+            self._acoustic_ids.update(events.evt_acoustic_torpedo.keys())
+            self._acoustic_torpedo_buf.update(events.evt_acoustic_torpedo)
 
         for sid, torpedo in events.evt_torpedo.items():
             relation = self._relations.get(torpedo.owner_id, 1)
-
-            x, y = self._renderer.get_scaled(
-                (torpedo.origin[0], torpedo.origin[1])
-            )
             if relation == 1 and self._renderer.dual_mode:
                 continue
-
-            if self._color:
-                color = COLORS_NORMAL[0 if self._color == "green" else 1]
-            else:
-                color = COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
-
-            dots.append((x, y, color, sid in self._acoustic_ids))
-        self._active_torpedoes.update(events.evt_torpedo)
-        self._acoustic_torpedo_buf.update(events.evt_acoustic_torpedo)
+            self._active_torpedoes[sid] = _ActiveTorpedo(
+                owner_id=torpedo.owner_id,
+                params_id=torpedo.params_id,
+                x=float(torpedo.origin[0]),
+                y=float(torpedo.origin[1]),
+                yaw=float(torpedo.yaw),
+                speed_bw=float(torpedo.speed_bw),
+                shot_id=torpedo.shot_id,
+                max_range_bw=self._get_max_range_bw(torpedo.params_id),
+                traveled_bw=0.0,
+                yaw_speed=0.0,
+                just_spawned=True,
+            )
 
         if self._acoustic_torpedo_buf:
             for sid in list(self._acoustic_torpedo_buf):
-                a_torpedo = self._acoustic_torpedo_buf[sid]
-                if torpedo := self._active_torpedoes.get(sid):
-                    _yaw = round(degrees(a_torpedo.yaw))
+                state = self._active_torpedoes.get(sid)
+                if state is None:
+                    continue
+                a_torpedo = self._acoustic_torpedo_buf.pop(sid)
+                state.x = float(a_torpedo.x)
+                state.y = float(a_torpedo.y)
+                if round(degrees(a_torpedo.yaw)) != 360:
+                    state.yaw = float(a_torpedo.yaw)
+                state.yaw_speed = float(a_torpedo.yaw_speed)
 
-                    if _yaw != 360:
-                        kwargs = {
-                            "origin": (a_torpedo.x, a_torpedo.y),
-                            "yaw": a_torpedo.yaw,
-                        }
-                    else:
-                        kwargs = {
-                            "origin": (a_torpedo.x, a_torpedo.y),
-                        }
+        space_size = getattr(self._renderer, "minimap_space_size", 0)
+        oob_bound = (
+            space_size / 2.0 + TORPEDO_OOB_MARGIN_BW
+            if space_size and space_size > 0
+            else 0.0
+        )
+        dt = float(self._renderer.frame_delta)
+        dots: list[tuple[int, int, str, bool]] = []
 
-                    self._active_torpedoes[sid] = torpedo._replace(**kwargs)
-                    del self._acoustic_torpedo_buf[sid]
-
-        for sid, active_torpedo in self._active_torpedoes.items():
-            relation = self._relations.get(active_torpedo.owner_id, 1)
-            x1, y1 = flip_y(active_torpedo.origin)
-            angle = active_torpedo.yaw
-            angle = angle - radians(90)
-            m_s_bw = active_torpedo.speed_bw * self._renderer.frame_delta
-            (x2, y2) = (
-                x1 + m_s_bw * cos(angle),
-                y1 + m_s_bw * sin(angle),
-            )
-            x, y = self._renderer.get_scaled((x2, y2), False)
-
+        for sid in list(self._active_torpedoes):
+            state = self._active_torpedoes[sid]
+            relation = self._relations.get(state.owner_id, 1)
             if relation == 1 and self._renderer.dual_mode:
+                self._active_torpedoes.pop(sid, None)
                 continue
 
-            if self._color:
-                color = COLORS_NORMAL[0 if self._color == "green" else 1]
+            if state.just_spawned:
+                state.just_spawned = False
             else:
-                color = COLORS_NORMAL.get(relation, COLORS_NORMAL[1])
+                if state.yaw_speed:
+                    state.yaw += state.yaw_speed * dt
+                x1, y1 = flip_y((state.x, state.y))
+                angle = state.yaw - radians(90)
+                step_bw = state.speed_bw * dt
+                x2 = x1 + step_bw * cos(angle)
+                y2 = y1 + step_bw * sin(angle)
+                state.x = x2
+                state.y = -y2
+                state.traveled_bw += abs(step_bw)
 
+                if state.traveled_bw > state.max_range_bw or (
+                    oob_bound > 0.0
+                    and (abs(state.x) > oob_bound or abs(state.y) > oob_bound)
+                ):
+                    self._active_torpedoes.pop(sid, None)
+                    self._acoustic_ids.discard(sid)
+                    self._acoustic_torpedo_buf.pop(sid, None)
+                    continue
+
+            x, y = self._renderer.get_scaled((state.x, state.y))
+            color = self._torpedo_color(relation)
             dots.append((x, y, color, sid in self._acoustic_ids))
-            self._active_torpedoes[sid] = active_torpedo._replace(
-                origin=(x2, -y2)
-            )
 
         if not dots:
             return

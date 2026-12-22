@@ -3,10 +3,17 @@ from unittest.mock import patch
 import pytest
 from PIL import Image
 
+from renderer.cli import build_parser, resolve_cli_resolution
+from renderer.layout import LayoutMetrics, minimap_only_size_for_height
 from renderer.render import (
     AsyncFrameWriter,
     RenderDual,
+    Renderer,
     RendererBase,
+    _LAST_PROBE_ERRORS,
+    _encoder_params,
+    _get_available_ffmpeg_encoders,
+    _probe_video_encoder,
     select_video_encoder,
 )
 
@@ -110,8 +117,166 @@ def test_resolution_rejects_non_native_aspect_ratio():
         "Resources", (), {"set_render_scale": lambda _, scale: None}
     )()
 
-    with pytest.raises(ValueError, match="aspect ratio"):
-        renderer._configure_resolution((1920, 1080))
+    for bad_size in ((1024, 1024), (1200, 900), (2560, 800)):
+        with pytest.raises(ValueError, match="aspect ratio"):
+            renderer._configure_resolution(bad_size)
+
+    with pytest.raises(ValueError, match="even"):
+        renderer._configure_resolution((1921, 1080))
+
+    renderer.logs = False
+    for bad_no_hud in ((1920, 1080), (1024, 1024)):
+        with pytest.raises(ValueError, match="aspect ratio"):
+            renderer._configure_resolution(bad_no_hud)
+
+
+@pytest.mark.parametrize(
+    (
+        "size",
+        "logs",
+        "expected_hdr",
+        "expected_origin",
+        "expected_map",
+        "expected_lp",
+        "expected_card",
+        "expected_div",
+        "expected_cols",
+    ),
+    [
+        ((1360, 850), True, 60, (40, 90), 760, 800, (806, 1350), (284, 260), (4, 6)),
+        ((1920, 1200), True, 85, (56, 127), 1073, 1129, (1137, 1906), (401, 368), (4, 6)),
+        ((1280, 720), True, 51, (34, 76), 644, 678, (683, 1272), (283, 306), (5, 8)),
+        ((1920, 1080), True, 76, (51, 114), 966, 1017, (1025, 1907), (423, 459), (5, 8)),
+        ((2560, 1440), True, 102, (68, 152), 1288, 1356, (1366, 2543), (565, 612), (5, 8)),
+        ((3840, 2160), True, 152, (102, 229), 1931, 2033, (2048, 3815), (848, 919), (5, 8)),
+        ((800, 850), False, 60, (40, 90), 760, 800, (0, 0), (0, 0), (0, 0)),
+        ((1016, 1080), False, 76, (50, 114), 966, 1016, (0, 0), (0, 0), (0, 0)),
+        ((1130, 1200), False, 85, (56, 127), 1073, 1129, (0, 0), (0, 0), (0, 0)),
+    ],
+)
+def test_layout_metrics_pixel_exact_across_resolutions(
+    size,
+    logs,
+    expected_hdr,
+    expected_origin,
+    expected_map,
+    expected_lp,
+    expected_card,
+    expected_div,
+    expected_cols,
+):
+    layout = LayoutMetrics.from_size(size[0], size[1], logs=logs)
+    assert layout.header_h == expected_hdr
+    assert layout.map_origin == expected_origin
+    assert layout.minimap_size == expected_map
+    assert layout.left_pane_w == expected_lp
+    assert layout.map_y + layout.minimap_size <= layout.usable_h
+    assert layout.legend_y + layout.left_pane_w <= layout.usable_h
+    assert layout.left_pane_w <= layout.width
+    assert (layout.card_x0, layout.card_x1) == expected_card
+    assert (layout.health_pane_w, layout.counter_pane_w) == expected_div
+    assert (layout.ribbon_cols, layout.achievement_cols) == expected_cols
+
+
+def test_layout_metrics_reserves_bottom_bar_height():
+    layout = LayoutMetrics.from_size(1920, 1080, logs=True, bottom_bar_h=22)
+    assert layout.usable_h == 1058
+    assert layout.bottom_bar_y0 == 1058
+    assert layout.bottom_bar_y1 == 1080
+    assert layout.map_y + layout.minimap_size == 1058
+    assert layout.card3_y1 < layout.bottom_bar_y0
+
+
+def test_cli_defaults_1920x1080_aspect_and_no_hud_linkage():
+    parser = build_parser()
+
+    ns_default = parser.parse_args(["--replay", "sample.wowsreplay"])
+    assert ns_default.resolution == (1920, 1080)
+    assert ns_default.aspect == "auto"
+    assert ns_default.no_hud is False
+    assert resolve_cli_resolution(
+        ns_default.resolution,
+        aspect=ns_default.aspect,
+        no_hud=ns_default.no_hud,
+        resolution_explicit=getattr(ns_default, "_resolution_explicit", False),
+    ) == (1920, 1080)
+
+    ns_85 = parser.parse_args(["--replay", "sample.wowsreplay", "--aspect", "8:5"])
+    assert resolve_cli_resolution(
+        ns_85.resolution,
+        aspect=ns_85.aspect,
+        no_hud=ns_85.no_hud,
+        resolution_explicit=getattr(ns_85, "_resolution_explicit", False),
+    ) == (1920, 1200)
+
+    ns_no_hud = parser.parse_args(["--replay", "sample.wowsreplay", "--no-hud"])
+    assert resolve_cli_resolution(
+        ns_no_hud.resolution,
+        aspect=ns_no_hud.aspect,
+        no_hud=ns_no_hud.no_hud,
+        resolution_explicit=getattr(ns_no_hud, "_resolution_explicit", False),
+    ) == (1016, 1080)
+
+    ns_no_hud_85 = parser.parse_args(
+        ["--replay", "sample.wowsreplay", "--no-hud", "--aspect", "8:5"]
+    )
+    assert resolve_cli_resolution(
+        ns_no_hud_85.resolution,
+        aspect=ns_no_hud_85.aspect,
+        no_hud=ns_no_hud_85.no_hud,
+        resolution_explicit=getattr(ns_no_hud_85, "_resolution_explicit", False),
+    ) == (1130, 1200)
+
+    ns_explicit = parser.parse_args(
+        ["--replay", "sample.wowsreplay", "--resolution", "2560x1440", "--aspect", "8:5"]
+    )
+    assert resolve_cli_resolution(
+        ns_explicit.resolution,
+        aspect=ns_explicit.aspect,
+        no_hud=ns_explicit.no_hud,
+        resolution_explicit=getattr(ns_explicit, "_resolution_explicit", False),
+    ) == (2560, 1440)
+    assert minimap_only_size_for_height(850) == (800, 850)
+
+
+@pytest.mark.parametrize(
+    ("res", "logs"),
+    [
+        ((1280, 720), True),
+        ((1920, 1080), True),
+        ((2560, 1440), True),
+        ((1920, 1200), True),
+        ((1360, 850), True),
+        ((1016, 1080), False),
+        ((800, 850), False),
+    ],
+)
+def test_load_map_matches_exact_layout_canvas_and_minimap_size(res, logs):
+    from renderer.data import BattleResult, ReplayData
+
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={},
+        building_info={},
+        events={},
+    )
+    renderer = Renderer(rd, logs=logs)
+    renderer._configure_resolution(res)
+    renderer._load_map()
+    assert renderer.minimap_bg.size == res
+    assert renderer.minimap_fg.size == (
+        renderer.layout.minimap_size,
+        renderer.layout.minimap_size,
+    )
+    assert renderer.map_origin == renderer.layout.map_origin
 
 
 def test_dual_render_rejects_unimplemented_native_mode():
@@ -147,8 +312,9 @@ def test_writer_rejects_invalid_video_options(option, value):
         renderer.get_writer("output.mp4", **options)
 
 
+@patch("renderer.render._get_available_ffmpeg_encoders", return_value=None)
 @patch("renderer.render._probe_video_encoder")
-def test_auto_encoder_selects_first_working_hardware(probe):
+def test_auto_encoder_selects_first_working_hardware(probe, _avail):
     probe.side_effect = [False, True]
 
     assert select_video_encoder("auto", "h264") == (
@@ -156,16 +322,18 @@ def test_auto_encoder_selects_first_working_hardware(probe):
         "Intel Quick Sync (h264_qsv)",
     )
     assert [call.args for call in probe.call_args_list] == [
-        ("h264_nvenc", "h264", (1920, 1200)),
-        ("h264_qsv", "h264", (1920, 1200)),
+        ("h264_nvenc", "h264", (1920, 1080)),
+        ("h264_qsv", "h264", (1920, 1080)),
     ]
 
 
+@patch("renderer.render.sys.platform", "linux")
+@patch("renderer.render._get_available_ffmpeg_encoders", return_value=None)
 @patch(
     "renderer.render._probe_video_encoder",
     side_effect=[False, False, False, False, True],
 )
-def test_auto_encoder_falls_back_to_cpu(probe):
+def test_auto_encoder_falls_back_to_cpu(probe, _avail):
     assert select_video_encoder("auto", "h264") == (
         "libx264",
         "CPU fallback (libx264)",
@@ -173,6 +341,31 @@ def test_auto_encoder_falls_back_to_cpu(probe):
     assert probe.call_count == 5
 
 
+@patch("renderer.render.sys.platform", "win32")
+@patch("renderer.render._get_available_ffmpeg_encoders", return_value=None)
+@patch("renderer.render._probe_video_encoder")
+def test_auto_encoder_skips_vaapi_on_windows(probe, _avail):
+    probe.side_effect = [False, False, False, True]
+
+    assert select_video_encoder("auto", "h264") == (
+        "libx264",
+        "CPU fallback (libx264)",
+    )
+    probed_codecs = [call.args[0] for call in probe.call_args_list]
+    assert probed_codecs == ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
+    assert "h264_vaapi" not in probed_codecs
+
+
+@patch("renderer.render.sys.platform", "linux")
+@patch(
+    "renderer.render._get_available_ffmpeg_encoders",
+    return_value=frozenset(
+        {
+            "hevc_nvenc", "hevc_qsv", "hevc_vaapi", "hevc_amf", "libx265",
+            "av1_nvenc", "av1_qsv", "av1_vaapi", "av1_amf", "libaom-av1",
+        }
+    ),
+)
 @patch(
     "renderer.render._probe_video_encoder",
     side_effect=[False, False, False, False, True],
@@ -181,24 +374,86 @@ def test_auto_encoder_falls_back_to_cpu(probe):
     ("video_codec", "expected"),
     [("h265", "libx265"), ("av1", "libaom-av1")],
 )
-def test_new_codecs_fall_back_to_cpu(probe, video_codec, expected):
+def test_new_codecs_fall_back_to_cpu(probe, _avail, video_codec, expected):
     codec, label = select_video_encoder("auto", video_codec)
 
     assert codec == expected
     assert label == f"CPU fallback ({expected})"
 
 
+@patch(
+    "renderer.render._get_available_ffmpeg_encoders",
+    return_value=frozenset({"libsvtav1", "libaom-av1"}),
+)
+@patch("renderer.render._probe_video_encoder", return_value=True)
+def test_cpu_av1_prefers_libsvtav1_when_compiled(probe, _avail):
+    assert select_video_encoder("cpu", "av1") == ("libsvtav1", "CPU (libsvtav1)")
+    params = _encoder_params("libsvtav1", "av1", 8)
+    assert "-preset" in params and "8" in params
+    assert "-crf" in params
+
+
+@patch("renderer.render.get_ffmpeg_exe", return_value="fake-ffmpeg")
+@patch("renderer.render.subprocess.run")
+def test_available_ffmpeg_encoders_cached_and_skips_uncompiled(run, _ffmpeg):
+    _get_available_ffmpeg_encoders.cache_clear()
+    run.return_value.returncode = 0
+    run.return_value.stdout = (
+        b"Encoders:\n"
+        b" V....D libx264              H.264 encoder\n"
+        b" V....D h264_nvenc           NVENC H.264\n"
+        b" A....D aac                  AAC audio\n"
+    )
+    avail = _get_available_ffmpeg_encoders("fake-ffmpeg")
+    assert avail == frozenset({"libx264", "h264_nvenc"})
+    # Second call hits cache with zero extra subprocess invocations
+    assert _get_available_ffmpeg_encoders("fake-ffmpeg") == avail
+    assert run.call_count == 1
+
+    with patch("renderer.render._probe_video_encoder", return_value=True) as probe:
+        # qsv is not in compiled list -> skipped with zero probe calls
+        codec, _ = select_video_encoder("cpu", "h264")
+        assert codec == "libx264"
+        assert probe.call_count == 1
+
+        probe.reset_mock()
+        with pytest.raises(RuntimeError, match="not compiled in FFmpeg"):
+            select_video_encoder("qsv", "h264")
+        assert probe.call_count == 0
+
+
+@patch("renderer.render.get_ffmpeg_exe", return_value="ffmpeg")
+@patch("renderer.render.subprocess.run")
+def test_probe_captures_stderr_and_surfaces_diagnostics(run, _ffmpeg, caplog):
+    _probe_video_encoder.cache_clear()
+    _LAST_PROBE_ERRORS.clear()
+    run.return_value.returncode = 1
+    run.return_value.stderr = b"line1\nDriver does not support NVENC API version\n"
+
+    with caplog.at_level("DEBUG", logger="renderer"):
+        ok = _probe_video_encoder("h264_nvenc", "h264", (1920, 1080))
+    assert ok is False
+    assert any("NVENC API version" in r.message for r in caplog.records)
+
+    with patch("renderer.render._get_available_ffmpeg_encoders", return_value=None):
+        with pytest.raises(RuntimeError, match="NVENC API version"):
+            select_video_encoder("nvenc", "h264", (1920, 1080))
+
+
+@patch("renderer.render._get_available_ffmpeg_encoders", return_value=None)
 @patch("renderer.render._probe_video_encoder", return_value=False)
-def test_explicit_unavailable_hardware_encoder_fails(probe):
+def test_explicit_unavailable_hardware_encoder_fails(probe, _avail):
     with pytest.raises(RuntimeError, match="not available"):
         select_video_encoder("qsv", "h265")
 
 
+@patch("renderer.render.sys.platform", "linux")
+@patch("renderer.render._get_available_ffmpeg_encoders", return_value=None)
 @patch.dict(
     "os.environ", {"VAAPI_DEVICE": "/dev/dri/renderD129"}, clear=False
 )
 @patch("renderer.render._probe_video_encoder")
-def test_auto_encoder_tries_vaapi_after_qsv(probe):
+def test_auto_encoder_tries_vaapi_after_qsv(probe, _avail):
     probe.side_effect = [False, False, True]
 
     assert select_video_encoder("auto", "h264") == (
@@ -208,7 +463,7 @@ def test_auto_encoder_tries_vaapi_after_qsv(probe):
     assert probe.call_args_list[-1].args == (
         "h264_vaapi",
         "h264",
-        (1920, 1200),
+        (1920, 1080),
         "/dev/dri/renderD129",
     )
 

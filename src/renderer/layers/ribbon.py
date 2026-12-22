@@ -57,10 +57,22 @@ class LayerRibbonBase(LayerBase):
         evt_ribbons = self._replay_data.events[game_time].evt_ribbon
         evt_achievement = self._replay_data.events[game_time].evt_achievement
 
-        start_x = self._renderer.px(812)
-        x_pos = start_x
-        y_pos = self._renderer.px(258)
-        max_y = self._renderer.px(504)
+        layout = getattr(self._renderer, "layout", None)
+        if layout is not None and layout.logs and layout.card_w > 0:
+            base_start_x = layout.ribbon_start_x
+            inner_w = layout.ribbon_inner_w
+            y_pos = layout.ribbon_y0
+            max_y = layout.ribbon_max_y
+        else:
+            base_start_x = self._renderer.px(812)
+            inner_w = max(1, self._renderer.px(532))
+            y_pos = self._renderer.px(258)
+            max_y = self._renderer.px(504)
+
+        rib_cols = 4
+        rib_start_x = base_start_x
+        x_pos = rib_start_x
+        rib_layout_ready = False
         last_y_height = 0
         drawn_ribbons = 0
 
@@ -138,6 +150,13 @@ class LayerRibbonBase(LayerBase):
                     )
                     self._images[cache_key] = (r_count, r_img.copy())
 
+                if not rib_layout_ready:
+                    rib_cols = max(1, inner_w // max(1, r_img.width))
+                    leftover = max(0, inner_w - rib_cols * r_img.width)
+                    rib_start_x = base_start_x + leftover // 2
+                    x_pos = rib_start_x
+                    rib_layout_ready = True
+
                 if y_pos + r_img.height > max_y:
                     break
 
@@ -146,16 +165,18 @@ class LayerRibbonBase(LayerBase):
                 x_pos += r_img.width
                 last_y_height = r_img.height
 
-                if drawn_ribbons % 4 == 0:
+                if drawn_ribbons % rib_cols == 0:
                     y_pos += r_img.height
-                    x_pos = start_x
+                    x_pos = rib_start_x
 
-        a_x_pos = start_x
-
-        if drawn_ribbons % 4 != 0:
+        if drawn_ribbons > 0 and drawn_ribbons % rib_cols != 0:
             y_pos += last_y_height
 
         if achievements := evt_achievement.get(self._replay_data.owner_id, None):
+            ach_cols = 6
+            ach_start_x = base_start_x
+            a_x_pos = ach_start_x
+            ach_layout_ready = False
             drawn_ach = 0
             for a_id, a_count in achievements.items():
                 cache_key = ("ach", a_id)
@@ -193,6 +214,13 @@ class LayerRibbonBase(LayerBase):
                         )
                     self._images[cache_key] = (a_count, a_image.copy())
 
+                if not ach_layout_ready:
+                    ach_cols = max(1, inner_w // max(1, a_image.width))
+                    leftover = max(0, inner_w - ach_cols * a_image.width)
+                    ach_start_x = base_start_x + leftover // 2
+                    a_x_pos = ach_start_x
+                    ach_layout_ready = True
+
                 if y_pos + a_image.height > max_y:
                     break
 
@@ -200,6 +228,6 @@ class LayerRibbonBase(LayerBase):
                 drawn_ach += 1
                 a_x_pos += a_image.width
 
-                if drawn_ach % 6 == 0:
+                if drawn_ach % ach_cols == 0:
                     y_pos += a_image.height
-                    a_x_pos = start_x
+                    a_x_pos = ach_start_x

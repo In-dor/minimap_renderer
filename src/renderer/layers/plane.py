@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from typing import Optional
 import numpy as np
 
@@ -7,7 +8,8 @@ from renderer.base import LayerBase
 from renderer.const import RELATION_NORMAL_STR
 
 from PIL import Image
-from functools import lru_cache
+
+_PLANE_ICON_CACHE_MAX = 256
 
 
 class LayerPlaneBase(LayerBase):
@@ -37,6 +39,9 @@ class LayerPlaneBase(LayerBase):
         self._vehicle_id_to_player = {
             v.ship_id: v for v in self._replay_data.player_info.values()
         }
+        self._plane_icon_cache: OrderedDict[
+            tuple[int, int, int, int], Optional[Image.Image]
+        ] = OrderedDict()
 
     def draw(self, game_time: int, image: Image.Image):
         """Draws the planes to the minimap image.
@@ -67,21 +72,15 @@ class LayerPlaneBase(LayerBase):
             m2 = round(icon.height / 2)
             image.alpha_composite(icon, (x - m1, y - m2))
 
-    @lru_cache
     def _get_plane_icon(
         self, owner_id: int, params_id: int, purpose: int, plane_relation: int
     ) -> Optional[Image.Image]:
-        """Loads the plane icon from the resources.
+        """Loads the plane icon from the resources with bounded instance LRU cache."""
+        cache_key = (owner_id, params_id, purpose, plane_relation)
+        if cache_key in self._plane_icon_cache:
+            self._plane_icon_cache.move_to_end(cache_key)
+            return self._plane_icon_cache[cache_key]
 
-        Args:
-            owner_id (int): Owner vehicle id.
-            params_id (int): Plane resource id.
-            purpose (int): Plane role.
-            plane_relation (int): Relation to the replay owner.
-
-        Returns:
-            Optional[Image.Image]: The image of the plane.
-        """
         player = self._vehicle_id_to_player.get(owner_id)
         upgrade = False
         if player is not None:
@@ -147,6 +146,9 @@ class LayerPlaneBase(LayerBase):
                 ["Auxiliary.png", "Scout.png"], path="plane_icons.ally"
             )
         if icon is None:
+            self._plane_icon_cache[cache_key] = None
+            if len(self._plane_icon_cache) > _PLANE_ICON_CACHE_MAX:
+                self._plane_icon_cache.popitem(last=False)
             return None
 
         if purpose == 1:
@@ -156,4 +158,7 @@ class LayerPlaneBase(LayerBase):
             ).astype(np.uint8)
             icon = Image.fromarray(icon_px)
 
+        self._plane_icon_cache[cache_key] = icon
+        if len(self._plane_icon_cache) > _PLANE_ICON_CACHE_MAX:
+            self._plane_icon_cache.popitem(last=False)
         return icon

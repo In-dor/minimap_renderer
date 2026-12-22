@@ -4,7 +4,7 @@ from renderer.base import LayerBase
 from renderer.const import COLORS_NORMAL
 from renderer.data import Message, ReplayData
 from renderer.render import Renderer
-from functools import lru_cache
+
 
 class LayerChatBase(LayerBase):
     """The class for handling in-game chat messages.
@@ -20,16 +20,34 @@ class LayerChatBase(LayerBase):
         self._replay_data = (
             replay_data if replay_data else self._renderer.replay_data
         )
-        self._font = None # to be decided per message
+        self._font = None  # to be decided per message
         self._players = self._replay_data.player_info
         self._generated_lines: dict[int, Image.Image] = {}
         self._messages: list[tuple[int, Message]] = []
-        self._line_cache: dict[tuple[Optional[int], Message], Image.Image] = {}
+        self._line_cache: dict[
+            tuple[Optional[int], Message, int], Image.Image
+        ] = {}
         int_keys = [k for k in self._replay_data.events if isinstance(k, int)]
         self._start_time_left = (
             self._replay_data.events[min(int_keys)].time_left
             if int_keys
             else 1200
+        )
+
+    def _chat_bounds(self) -> tuple[int, int, int, int]:
+        layout = getattr(self._renderer, "layout", None)
+        if layout is not None and layout.logs and layout.card_w > 0:
+            return (
+                layout.chat_x,
+                layout.chat_bottom_y,
+                layout.chat_min_y,
+                layout.chat_max_w,
+            )
+        return (
+            self._renderer.px(818),
+            self._renderer.px(840),
+            self._renderer.px(750),
+            max(1, self._renderer.px(518)),
         )
 
     def draw(self, game_time: int, image: Image.Image):
@@ -44,16 +62,18 @@ class LayerChatBase(LayerBase):
             if isinstance(game_time, int):
                 ts_sec = max(0, game_time)
             else:
-                ts_sec = max(0, self._start_time_left - evt.time_left)
+                battle_time = getattr(self._renderer, "current_battle_time", None)
+                if isinstance(battle_time, int):
+                    ts_sec = max(0, battle_time)
+                else:
+                    ts_sec = max(0, self._start_time_left - evt.time_left)
             for msg in evt.evt_chat:
                 self._messages.append((ts_sec, msg))
 
-        x_pos = self._renderer.px(818)
-        y_pos = self._renderer.px(840)
-        min_y = self._renderer.px(750)
+        x_pos, y_pos, min_y, max_w = self._chat_bounds()
 
         for ts_sec, message in reversed(self._messages[-5:]):
-            line = self.build(message, ts_sec)
+            line = self.build(message, ts_sec, max_w=max_w)
             _, l_h = line.size
             y_pos -= l_h
             if y_pos < min_y:
@@ -61,18 +81,25 @@ class LayerChatBase(LayerBase):
             image.alpha_composite(line, (x_pos, y_pos))
 
     def build(
-        self, message: Message, timestamp_sec: Optional[int] = None
+        self,
+        message: Message,
+        timestamp_sec: Optional[int] = None,
+        max_w: Optional[int] = None,
     ) -> Image.Image:
         """Builds the line message as an image.
 
         Args:
             message (Message): The message.
             timestamp_sec (Optional[int]): Elapsed battle seconds for [MM:SS].
+            max_w (Optional[int]): Maximum line width in pixels.
 
         Returns:
             Image.Image: Image of the chat message.
         """
-        cache_key = (timestamp_sec, message)
+        if max_w is None:
+            _, _, _, max_w = self._chat_bounds()
+        max_w = max(1, int(max_w))
+        cache_key = (timestamp_sec, message, max_w)
         if cached := self._line_cache.get(cache_key):
             return cached
 
@@ -107,7 +134,6 @@ class LayerChatBase(LayerBase):
             f"{clan_tag}{name}{msg_text}", size=12
         )
         line_h = max(1, self._renderer.px(18))
-        max_w = max(1, self._renderer.px(518))
         base = Image.new("RGBA", (max_w, line_h))
         draw = ImageDraw.Draw(base)
 

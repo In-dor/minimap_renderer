@@ -5,6 +5,12 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+from renderer.layout import (
+    ASPECT_MODES,
+    DEFAULT_RESOLUTION_8_5,
+    DEFAULT_RESOLUTION_16_9,
+    minimap_only_size_for_height,
+)
 from renderer.render import (
     ENCODER_MODES,
     INTERPOLATION_MODES,
@@ -16,12 +22,20 @@ from renderer.utils import LOGGER
 from replay_parser import ReplayParser
 
 
+class _ResolutionAction(argparse.Action):
+    """Stores parsed resolution while recording whether ``--resolution`` was explicit."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_resolution_explicit", True)
+
+
 def resolution(value: str) -> tuple[int, int]:
     try:
         width, height = map(int, value.lower().split("x", maxsplit=1))
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
-            "resolution must use WIDTHxHEIGHT, for example 1920x1200"
+            "resolution must use WIDTHxHEIGHT, for example 1920x1080"
         ) from exc
 
     if width <= 0 or height <= 0 or width % 2 or height % 2:
@@ -29,6 +43,29 @@ def resolution(value: str) -> tuple[int, int]:
             "resolution width and height must be positive even numbers"
         )
     return width, height
+
+
+def resolve_cli_resolution(
+    parsed_resolution: tuple[int, int] | None,
+    *,
+    aspect: str = "auto",
+    no_hud: bool = False,
+    resolution_explicit: bool = False,
+) -> tuple[int, int]:
+    """Resolves final output resolution from ``--resolution``, ``--aspect``, and ``--no-hud``."""
+    if resolution_explicit and parsed_resolution is not None:
+        return parsed_resolution
+
+    if aspect == "8:5":
+        base_res = DEFAULT_RESOLUTION_8_5
+    elif aspect == "16:9":
+        base_res = DEFAULT_RESOLUTION_16_9
+    else:
+        base_res = parsed_resolution or DEFAULT_RESOLUTION_16_9
+
+    if no_hud:
+        return minimap_only_size_for_height(base_res[1])
+    return base_res
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -46,9 +83,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resolution",
         type=resolution,
-        default=(1920, 1200),
+        action=_ResolutionAction,
+        default=DEFAULT_RESOLUTION_16_9,
         metavar="WIDTHxHEIGHT",
-        help="output resolution (default: 1920x1200)",
+        help="output resolution (default: 1920x1080)",
+    )
+    parser.add_argument(
+        "--aspect",
+        choices=ASPECT_MODES,
+        default="auto",
+        help="preset aspect ratio when --resolution is omitted: auto, 16:9 (1920x1080), "
+        "or 8:5 (1920x1200) (default: auto)",
+    )
+    parser.add_argument(
+        "--no-hud",
+        action="store_true",
+        help="render minimap only without right-side HUD panel",
     )
     parser.add_argument(
         "--quality",
@@ -103,6 +153,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--fps must be greater than 0")
     if namespace.speed <= 0:
         parser.error("--speed must be greater than 0")
+    target_resolution = resolve_cli_resolution(
+        namespace.resolution,
+        aspect=namespace.aspect,
+        no_hud=namespace.no_hud,
+        resolution_explicit=getattr(namespace, "_resolution_explicit", False),
+    )
     path = Path(namespace.replay)
     report_output_path = namespace.report_path or str(
         path.parent.joinpath(f"{path.stem}-report.png")
@@ -128,7 +184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         LOGGER.info("Rendering the replay file...")
         renderer = Renderer(
             replay_info["hidden"]["replay_data"],
-            logs=True,
+            logs=not namespace.no_hud,
             enable_chat=True,
             use_tqdm=True,
         )
@@ -138,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             str(video_path),
             fps=namespace.fps,
             speed=namespace.speed,
-            resolution=namespace.resolution,
+            resolution=target_resolution,
             quality=namespace.quality,
             interpolation=namespace.interpolation,
             encoder=namespace.encoder,

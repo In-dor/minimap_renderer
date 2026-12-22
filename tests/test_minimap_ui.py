@@ -1265,3 +1265,540 @@ def test_shipbuilder_crew_combat_signals_url_quote_and_warning(caplog):
     assert len(builds) == 2
     assert builds[1]["build_url"] == ""
     assert any("Failed to generate ShipBuilder URL" in r.message for r in caplog.records)
+
+
+def test_16_9_hud_layers_ribbon_5x8_health_counter_frag_chat_bounds():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1, name="AlphaCap")
+    p2 = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=1, name="BravoTarget")
+    ribbons_5 = {0: 12, 1: 3, 2: 4, 3: 5, 4: 6}
+    ach_8 = {1000 + i: 1 for i in range(8)}
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1, 2: p2},
+        building_info={},
+        events={
+            10: _make_events(
+                evt_vehicle={1001: _make_vehicle(1, 1001, health=15000)},
+                evt_ribbon={1001: ribbons_5},
+                evt_achievement={1: ach_8},
+                evt_damage_maps={"Enemy": {2: (1, 123456.0)}, "Agro": {}, "Spot": {}},
+                evt_frag=[Frag(killed_id=1002, fragger_id=1001, death_type=2)],
+                evt_chat=[Message(1, "battle_common", "Wide 16:9 chat message test!")],
+            )
+        },
+    )
+
+    # 16:9 1920x1080 -> 5 ribbons on single row + 8 achievements on single row
+    r169 = Renderer(rd, logs=True, enable_chat=True)
+    r169._configure_resolution((1920, 1080))
+    r169._load_map()
+    r169._draw_header(r169.minimap_bg)
+    layout = r169.layout
+    assert layout.ribbon_cols == 5 and layout.achievement_cols == 8
+
+    rib_img_169 = Image.new("RGBA", r169.output_size)
+    LayerRibbonBase(r169).draw(10, rib_img_169)
+    rb = rib_img_169.getbbox()
+    assert rb is not None
+    assert rb[0] >= layout.card_x0
+    assert rb[2] <= layout.card_x1
+    assert rb[3] <= layout.card2_y1
+    # All 5 ribbons fit on row 1 (~65px) + 8 achievements on row 2 (~102px)
+    assert (rb[3] - rb[1]) <= round((51 + 80 + 8) * r169.render_scale)
+
+    # 8:5 1920x1200 -> 5 ribbons wrap to 2 rows (4 + 1)
+    r85 = Renderer(rd, logs=True, enable_chat=True)
+    r85._configure_resolution((1920, 1200))
+    r85._load_map()
+    rib_only_rd = rd._replace(
+        events={10: rd.events[10]._replace(evt_achievement={})}
+    )
+    r85_rib = Renderer(rib_only_rd, logs=True)
+    r85_rib._configure_resolution((1920, 1200))
+    rib_img_85 = Image.new("RGBA", r85_rib.output_size)
+    LayerRibbonBase(r85_rib).draw(10, rib_img_85)
+    rb85 = rib_img_85.getbbox()
+    assert rb85 is not None
+    # 2 rows of 51px ribbons at 1920x1200 (~144px tall), strictly > 1 row (~72px)
+    assert (rb85[3] - rb85[1]) > round(75 * r85_rib.render_scale)
+
+    # Health, Counter, Frag, Chat, Score all stay cleanly inside their 16:9 regions
+    hud = Image.new("RGBA", r169.output_size)
+    LayerHealthBase(r169).draw(10, hud)
+    hb = hud.getbbox()
+    assert hb is not None and hb[0] >= layout.card_x0 and hb[2] <= layout.c2_div_x
+
+    cnt_img = Image.new("RGBA", r169.output_size)
+    LayerCounterBase(r169).draw(10, cnt_img)
+    cb = cnt_img.getbbox()
+    assert cb is not None and cb[0] >= layout.c2_div_x and cb[2] <= layout.card_x1
+
+    frag_img = Image.new("RGBA", r169.output_size)
+    LayerFragBase(r169).draw(10, frag_img)
+    fb = frag_img.getbbox()
+    assert fb is not None and fb[0] >= layout.card_x0 and fb[2] <= layout.card_x1
+
+    chat_img = Image.new("RGBA", r169.output_size)
+    LayerChatBase(r169).draw(10, chat_img)
+    chb = chat_img.getbbox()
+    assert chb is not None and chb[0] >= layout.card_x0 and chb[2] <= layout.card_x1
+
+    score_img = Image.new("RGBA", r169.output_size)
+    LayerScoreBase(r169).draw(10, score_img)
+    sb = score_img.getbbox()
+    assert sb is not None and sb[2] <= layout.left_pane_w and sb[3] <= layout.header_h
+
+
+def test_torpedo_no_double_draw_range_oob_dual_filter_and_yaw_speed():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p_ally = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=0)
+    p_enemy = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p_ally, 2: p_enemy},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_torpedo={
+                    10: Torpedo(1001, 777777, (0, 0), yaw=0.0, speed_bw=50.0, shot_id=10),
+                    20: Torpedo(1002, 777777, (0, 0), yaw=0.0, speed_bw=50.0, shot_id=20),
+                },
+                evt_acoustic_torpedo={
+                    10: AcousticTorpedo(1001, 10, 0, 0, yaw=0.0, yaw_speed=0.5)
+                },
+            ),
+            1: _make_events(),
+            2: _make_events(),
+            3: _make_events(),
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+    renderer.frame_delta = 1.0
+
+    layer = LayerTorpedoBase(renderer)
+    # Configure 3 km max range => (3 / 0.03) * 1.08 = 108.0 BW (expires on step 3: 150 > 108)
+    layer._projectiles[777777] = [30, 3.0]
+
+    # Frame 0: drawn ONCE at origin (0, 0) without advancing
+    c0 = Image.new("RGBA", renderer.minimap_fg.size)
+    layer.draw(0, c0)
+    state10 = layer._active_torpedoes[10]
+    assert (state10.x, state10.y) == (0.0, 0.0)
+    assert state10.traveled_bw == 0.0
+    assert state10.just_spawned is False
+    assert state10.yaw_speed == pytest.approx(0.5)
+
+    # Frame 1: advances using integrated yaw += yaw_speed * dt
+    c1 = Image.new("RGBA", renderer.minimap_fg.size)
+    layer.draw(1, c1)
+    assert state10.yaw == pytest.approx(0.5)
+    assert state10.traveled_bw == pytest.approx(50.0)
+    assert state10.x > 0.0 and state10.y > 0.0
+
+    # Frame 2 (100 BW <= 108 BW): still alive; Frame 3 (150 BW > 108 BW): expired
+    layer.draw(2, Image.new("RGBA", renderer.minimap_fg.size))
+    assert 10 in layer._active_torpedoes
+    layer.draw(3, Image.new("RGBA", renderer.minimap_fg.size))
+    assert 10 not in layer._active_torpedoes
+
+    # Dual mode skips enemy relation==1 torpedoes before inserting into _active_torpedoes
+    renderer.dual_mode = True
+    dual_layer = LayerTorpedoBase(renderer, color="green")
+    dual_layer.draw(0, Image.new("RGBA", renderer.minimap_fg.size))
+    assert 10 in dual_layer._active_torpedoes
+    assert 20 not in dual_layer._active_torpedoes
+
+
+def test_shot_skips_origin_dot_uses_deque_no_end_freeze_and_splits_secondary():
+    from collections import deque
+
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    proj = resman.load_json("projectiles.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    shell_pid = next(
+        pid for pid, val in proj.items() if isinstance(pid, int) and val in SHELL_COLORS
+    )
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=0)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_shot=[Shot(1001, shell_pid, (-100, 0), (100, 0), shot_id=42, t_time=2)]
+            ),
+            1: _make_events(),
+            2: _make_events(),
+            3: _make_events(),
+            4: _make_events(),
+            5: _make_events(),
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+    renderer.frame_delta = 0.25
+
+    shot_layer = LayerShotBase(renderer)
+    # Mark shell_pid as main battery so it draws directly opaque
+    shot_layer._main_ammo[1001] = {shell_pid}
+
+    # Subframe 0..3 interpolate seg0->seg1; subframe 4 draws seg1 once and destroys (no freeze!)
+    bboxes = []
+    for t in range(6):
+        c = Image.new("RGBA", renderer.minimap_fg.size)
+        shot_layer.draw(t, c)
+        if t == 0:
+            assert isinstance(shot_layer._projectiles[42], deque)
+            assert len(shot_layer._projectiles[42]) == 2
+        bboxes.append(c.getbbox())
+
+    # Frames 0..4 all draw non-empty advancing segments; frame 5 is completely expired
+    assert all(b is not None for b in bboxes[:5])
+    assert bboxes[0] != bboxes[1] and bboxes[3] != bboxes[4]
+    assert bboxes[5] is None
+    assert 42 not in shot_layer._projectiles
+
+
+def test_conman_absolute_expiry_jump_interrupt_dual_merge_and_dead_prune():
+    from renderer.data import Consumable
+
+    p1 = _make_player(pid=1, ship_id=1001, relation=-1)
+    rd1 = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            10: _make_events(
+                evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)},
+                evt_consumable={1001: [Consumable(1001, 10, 5.0)]},
+            ),
+            14: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)}),
+            15: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)}),
+            20: _make_events(
+                evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)},
+                evt_consumable={1001: [Consumable(1001, 12, 30.0)]},
+            ),
+            22: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=False)}),
+        },
+    )
+    rd2 = rd1._replace(
+        events={
+            10: _make_events(
+                evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)},
+                evt_consumable={1001: [Consumable(1001, 11, 20.0)]},
+            ),
+            14: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)}),
+            15: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)}),
+            20: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=True)}),
+            22: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, is_alive=False)}),
+        }
+    )
+
+    cm = ConsumableManager([rd1, rd2])
+    cm.update(10)
+    # Both replays merged for ship 1001 (no overwrite!)
+    assert cm.active_consumables[1001] == {10: 15, 11: 30}
+
+    cm.update(14)
+    assert 10 in cm.active_consumables[1001]
+    cm.update(15)
+    # Absolute expiry at game_time >= expire_at (15 >= 15)
+    assert 10 not in cm.active_consumables[1001]
+    assert 11 in cm.active_consumables[1001]
+
+    # Explicit interrupt removes consumable immediately
+    cm.interrupt(1001, 11)
+    assert 1001 not in cm.active_consumables
+
+    # Dead ship clears active consumables immediately
+    cm.update(20)
+    assert 12 in cm.active_consumables[1001]
+    cm.update(22)
+    assert 1001 not in cm.active_consumables
+
+
+def test_chat_uses_renderer_current_battle_time_during_ops_bonus_time():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(time_left=1200),
+            # Native sample key where Operations added +300s bonus time (time_left > start)
+            ("native", 740): _make_events(
+                time_left=1500,
+                evt_chat=[Message(1, "battle_common", "Bonus time added!")],
+            ),
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer.current_battle_time = 185  # 03:05
+
+    chat = LayerChatBase(renderer)
+    chat.draw(("native", 740), Image.new("RGBA", renderer.output_size))
+    assert chat._messages == [(185, Message(1, "battle_common", "Bonus time added!"))]
+
+
+def test_no_instance_lru_cache_memory_leaks_and_bounded_caches():
+    import gc
+    import weakref
+
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={0: _make_events()},
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+
+    ship_layer = LayerShipBase(renderer)
+    plane_layer = LayerPlaneBase(renderer)
+    cap_layer = LayerCaptureBase(renderer)
+    marker_layer = LayerMarkersBase(renderer)
+
+    # Trigger all 6 formerly leaking methods
+    name = ship_layer._ship_icon_name(True, True, "Cruiser", 0, True, 1, False)
+    assert ship_layer._get_rotated_ship_icon(name, 15.0) is not None
+    assert plane_layer._get_plane_icon(1001, 999999, 0, 0) is not None
+    p_a = cap_layer._get_progress("#ffffff", "#4ce8aa", 0.1234)
+    p_b = cap_layer._get_progress("#ffffff", "#4ce8aa", 0.1249)
+    assert p_a is p_b  # round(percent, 2) cache hit!
+    assert marker_layer._draw_arc_aa((40, 40), "#4ce8aa") is not None
+    assert marker_layer._draw_ellipse_aa((40, 40), "#fe4d2a") is not None
+
+    refs = [
+        weakref.ref(renderer),
+        weakref.ref(ship_layer),
+        weakref.ref(plane_layer),
+        weakref.ref(cap_layer),
+        weakref.ref(marker_layer),
+    ]
+    del ship_layer, plane_layer, cap_layer, marker_layer, renderer
+    gc.collect()
+    assert all(r() is None for r in refs)
+
+
+def test_smoke_identity_fast_path_and_union_find_clusters():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    spid = next(k for k in ships if isinstance(k, int))
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    shared_smoke = {
+        1: Smoke(entity_id=1, radius=15.0, points=[(-350, -300), (-340, -300)]),
+        2: Smoke(entity_id=2, radius=15.0, points=[(350, 300)]),
+    }
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={
+            0: _make_events(evt_smoke=shared_smoke),
+            1: _make_events(evt_smoke=shared_smoke),
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+
+    smoke_layer = LayerSmokeBase(renderer)
+    c0 = Image.new("RGBA", renderer.minimap_fg.size)
+    smoke_layer.draw(0, c0)
+    assert smoke_layer._cached_patches is not None
+    assert len(smoke_layer._cached_patches) == 2
+
+    # Combined area of the 2 separated flank patches is far smaller than full canvas bbox
+    patch_area = sum(p.width * p.height for p, _ in smoke_layer._cached_patches)
+    full_bbox = c0.getbbox()
+    assert full_bbox is not None
+    full_area = (full_bbox[2] - full_bbox[0]) * (full_bbox[3] - full_bbox[1])
+    assert patch_area < full_area * 0.25
+
+    # Identical dict hits O(1) fast path reusing exact cached patch list
+    first_patches = smoke_layer._cached_patches
+    c1 = Image.new("RGBA", renderer.minimap_fg.size)
+    smoke_layer.draw(1, c1)
+    assert smoke_layer._cached_patches is first_patches
+    assert np.array_equal(np.array(c0), np.array(c1))
+
+
+def test_ship_draw_dead_split_set_deads_and_wide_consumable_row():
+    resman = ResourceManager("15_9_0")
+    ships = resman.load_json("ships.json")
+    abilities = resman.load_json("abilities.json")
+    spid = next(
+        k
+        for k, v in abilities.items()
+        if isinstance(k, int) and k in ships and len(v.get("id_to_index", {})) >= 4
+    )
+    aids = [int(a) for a in list(abilities[spid]["id_to_index"].keys())[:5]]
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=spid, relation=-1)
+    p2 = _make_player(pid=2, ship_id=1002, ship_params_id=spid, relation=1)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_9_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1, 2: p2},
+        building_info={},
+        events={
+            0: _make_events(
+                evt_vehicle={
+                    1001: _make_vehicle(1, 1001, is_alive=True, x=-100, y=0, relation=-1),
+                    1002: _make_vehicle(2, 1002, is_alive=False, x=150, y=0, relation=1),
+                }
+            )
+        },
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+    renderer.conman.active_consumables = {1001: {aid: 99 for aid in aids}}
+
+    ship_layer = LayerShipBase(renderer)
+    assert isinstance(ship_layer._deads, set)
+
+    base_map = Image.new("RGBA", renderer.minimap_fg.size)
+    ship_layer.draw_dead(0, base_map)
+    assert 1002 in ship_layer._deads
+    assert base_map.getbbox() is not None
+
+    # draw(draw_dead=False) draws ONLY living ship 1001, leaving dead ship position empty
+    dyn_only = Image.new("RGBA", renderer.minimap_fg.size)
+    ship_layer.draw(0, dyn_only, draw_dead=False)
+    dx, dy = renderer.get_scaled((150, 0))
+    assert dyn_only.getpixel((dx, dy))[3] == 0
+    assert dyn_only.getbbox() is not None
+
+
+def test_markers_submarine_locator_double_dashed_cyan_ring():
+    resman = ResourceManager("15_11_0")
+    ships = resman.load_json("ships.json")
+    abilities = resman.load_json("abilities.json")
+    sub_spid, sub_aid = next(
+        (k, int(aid))
+        for k, v in abilities.items()
+        if isinstance(k, int)
+        and k in ships
+        for aid, idx in (v.get("id_to_index") or {}).items()
+        if "SubmarineLocator" in str(idx)
+    )
+    p1 = _make_player(pid=1, ship_id=1001, ship_params_id=sub_spid, relation=0)
+    rd = ReplayData(
+        game_arena_id=1,
+        game_version="15_11_0",
+        game_map="16_OC_bees_to_honey",
+        game_battle_type=1249,
+        game_win_score=1000,
+        game_result=BattleResult(0, 0),
+        owner_avatar_id=1,
+        owner_vehicle_id=1001,
+        owner_id=1,
+        player_info={1: p1},
+        building_info={},
+        events={0: _make_events(evt_vehicle={1001: _make_vehicle(1, 1001, relation=0)})},
+    )
+    renderer = Renderer(rd, logs=True)
+    renderer._configure_resolution((1920, 1080))
+    renderer._load_map()
+
+    # Empty active_consumables fast-returns without drawing
+    empty_canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    LayerMarkersBase(renderer).draw(0, empty_canvas)
+    assert empty_canvas.getbbox() is None
+
+    # Active SubmarineLocator draws #7cd8ff double thin dashed ring
+    renderer.conman.active_consumables = {1001: {sub_aid: 60}}
+    canvas = Image.new("RGBA", renderer.minimap_fg.size)
+    LayerMarkersBase(renderer).draw(0, canvas)
+    assert canvas.getbbox() is not None
+    arr = np.array(canvas)
+    target_rgb = np.array(ImageColor.getrgb("#7cd8ff"))
+    # Anti-aliased cyan-violet pixels near #7cd8ff are present
+    close_mask = (
+        (arr[:, :, 3] > 120)
+        & (np.abs(arr[:, :, 0].astype(int) - target_rgb[0]) <= 12)
+        & (np.abs(arr[:, :, 1].astype(int) - target_rgb[1]) <= 12)
+        & (np.abs(arr[:, :, 2].astype(int) - target_rgb[2]) <= 12)
+    )
+    assert np.count_nonzero(close_mask) > 50

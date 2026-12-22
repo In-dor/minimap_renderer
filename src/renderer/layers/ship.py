@@ -16,6 +16,7 @@ from functools import lru_cache
 
 _HOLDER_CACHE_MAX = 512
 _CONSUMABLE_CACHE_MAX = 512
+_ROTATED_ICON_CACHE_MAX = 2048
 
 MIN_VIEW_DISTANCES = {
     1: 15000,
@@ -87,7 +88,10 @@ class LayerShipBase(LayerBase):
             self._replay_data.owner_id
         )
         self._owner_view_range = self._get_max_dist()
-        self._deads: list[int] = []
+        self._deads: set[int] = set()
+        self._rotated_icon_cache: OrderedDict[
+            tuple[str, float], Optional[Image.Image]
+        ] = OrderedDict()
         self._image_dead = Image.new(
             renderer.minimap_fg.mode, renderer.minimap_fg.size
         )
@@ -156,13 +160,78 @@ class LayerShipBase(LayerBase):
                     max_dist *= mod_coef
         return max_dist
 
-    def draw(self, game_time: int, image: Image.Image):
+    def draw_dead(self, game_time: int, image: Image.Image) -> None:
+        """Records newly sunk ships and composites the cached dead-ship overlay.
+
+        Called at 1 Hz in ``draw_interval_base`` during native 60 FPS rendering, or
+        inline from ``draw(..., draw_dead=True)`` in non-native / dual modes.
+        """
+        player_info = self._replay_data.player_info
+        evt_vehicles = self._replay_data.events[game_time].evt_vehicle
+
+        for vehicle in evt_vehicles.values():
+            if vehicle.is_alive or vehicle.vehicle_id in self._deads:
+                continue
+            if self._renderer.dual_mode and vehicle.relation == 1:
+                continue
+
+            player = player_info.get(vehicle.player_id)
+            if player is None:
+                continue
+            ship = self._ships.get(player.ship_params_id)
+            if ship is None:
+                continue
+
+            if self._color:
+                relation = 0 if self._color == "green" else 1
+            else:
+                relation = player.relation
+
+            icon_name = self._ship_icon_name(
+                False,
+                vehicle.is_visible,
+                ship.get("species", "Cruiser"),
+                relation,
+                False,
+                vehicle.visibility_flag,
+                self._renderer.dual_mode,
+            )
+            angle = round(-vehicle.yaw * 2) / 2
+            icon = self._get_rotated_ship_icon(icon_name, angle)
+            if icon is None:
+                continue
+            x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
+            dest_x = x - round(icon.width / 2)
+            dest_y = y - round(icon.height / 2)
+            self._deads.add(vehicle.vehicle_id)
+            self._image_dead.alpha_composite(icon, dest=(dest_x, dest_y))
+            self._expand_dead_bbox(dest_x, dest_y, icon.size)
+
+        if self._dead_bbox is not None:
+            image.alpha_composite(
+                self._image_dead,
+                dest=self._dead_bbox[:2],
+                source=self._dead_bbox,
+            )
+
+    def draw(
+        self,
+        game_time: int,
+        image: Image.Image,
+        *,
+        draw_dead: bool = True,
+    ):
         """Draws the ship icons to the minimap image.
 
         Args:
             game_time (int): The game time.
             image (Image.Image): The minimap image.
+            draw_dead (bool): When False, assumes ``draw_dead()`` was already
+                composited into the interval base layer.
         """
+        if draw_dead:
+            self.draw_dead(game_time, image)
+
         player_info = self._replay_data.player_info
         events = self._replay_data.events
         evt_vehicles = events[game_time].evt_vehicle
@@ -171,13 +240,6 @@ class LayerShipBase(LayerBase):
             if self._owner is not None
             else None
         )
-
-        if self._dead_bbox is not None:
-            image.alpha_composite(
-                self._image_dead,
-                dest=self._dead_bbox[:2],
-                source=self._dead_bbox,
-            )
 
         base_owner_view_range = self._owner_view_range
         if owner_vehicle is not None and self._owner is not None:
@@ -209,6 +271,9 @@ class LayerShipBase(LayerBase):
         owner_min_view = MIN_VIEW_DISTANCES.get(
             owner_ship.get("level", 10), 35000
         )
+        owner_view_range = max(
+            base_owner_view_range * 1.25, owner_min_view
+        )
 
         placed_rects: list[tuple[int, int, int, int]] = []
         overlap_step = max(6, self._renderer.px(12))
@@ -217,7 +282,7 @@ class LayerShipBase(LayerBase):
             if self._renderer.dual_mode and vehicle.relation == 1:
                 continue
 
-            if vehicle.vehicle_id in self._deads:
+            if not vehicle.is_alive or vehicle.vehicle_id in self._deads:
                 continue
 
             player = player_info.get(vehicle.player_id)
@@ -236,9 +301,6 @@ class LayerShipBase(LayerBase):
             ):
                 distance_bw = hypot(
                     vehicle.x - owner_vehicle.x, vehicle.y - owner_vehicle.y
-                )
-                owner_view_range = max(
-                    base_owner_view_range * 1.25, owner_min_view
                 )
                 distance_m = distance_bw * 30
                 is_in_view_range = owner_view_range >= distance_m
@@ -265,6 +327,7 @@ class LayerShipBase(LayerBase):
                 relation,
                 is_in_view_range,
                 vehicle.visibility_flag,
+                self._renderer.dual_mode,
             )
             angle = round(-vehicle.yaw * 2) / 2
             icon = self._get_rotated_ship_icon(icon_name, angle)
@@ -272,7 +335,7 @@ class LayerShipBase(LayerBase):
                 continue
             x, y = self._renderer.get_scaled((vehicle.x, vehicle.y))
 
-            if vehicle.is_alive and not self._renderer.dual_mode:
+            if not self._renderer.dual_mode:
                 if (
                     not vehicle.is_visible
                     or relation == 1
@@ -285,62 +348,55 @@ class LayerShipBase(LayerBase):
                     )
                     continue
 
-            if vehicle.is_alive:
-                if vehicle.is_visible:
-                    edge_distance = self._renderer.px(34)
-                    near_top = y <= edge_distance
-                    c_y_pos = (
-                        self._renderer.px(94)
-                        if near_top
-                        else self._renderer.px(20)
-                    )
+            if vehicle.is_visible:
+                edge_distance = self._renderer.px(34)
+                near_top = y <= edge_distance
+                c_y_pos = (
+                    self._renderer.px(94)
+                    if near_top
+                    else self._renderer.px(20)
+                )
 
-                    cropped_holder, ox, oy = self._get_ship_holder(
-                        vehicle,
-                        player,
-                        color,
-                        is_in_view_range,
-                        0,
-                        c_y_pos,
+                cropped_holder, ox, oy = self._get_ship_holder(
+                    vehicle,
+                    player,
+                    color,
+                    is_in_view_range,
+                    0,
+                    c_y_pos,
+                )
+                if cropped_holder is not None:
+                    cw, ch = cropped_holder.size
+                    margin = max(2, self._renderer.px(2))
+                    raw_dx = max(
+                        margin,
+                        min(max(margin, image.width - cw - margin), x + ox),
                     )
-                    if cropped_holder is not None:
-                        cw, ch = cropped_holder.size
-                        margin = max(2, self._renderer.px(2))
-                        raw_dx = max(
-                            margin,
-                            min(max(margin, image.width - cw - margin), x + ox),
+                    raw_dy = y + oy
+                    if raw_dy + ch > image.height - margin:
+                        raw_dy = (
+                            y
+                            - round(icon.height / 2)
+                            - ch
+                            - max(2, self._renderer.px(3))
                         )
-                        raw_dy = y + oy
-                        if raw_dy + ch > image.height - margin:
-                            raw_dy = (
-                                y
-                                - round(icon.height / 2)
-                                - ch
-                                - max(2, self._renderer.px(3))
-                            )
-                        dest_x, dest_y = self._resolve_label_position(
-                            raw_dx,
-                            raw_dy,
-                            cw,
-                            ch,
-                            image.width,
-                            image.height,
-                            placed_rects,
-                            overlap_step,
-                        )
-                        placed_rects.append(
-                            (dest_x, dest_y, dest_x + cw, dest_y + ch)
-                        )
-                        image.alpha_composite(
-                            cropped_holder,
-                            dest=(dest_x, dest_y),
-                        )
-            if not vehicle.is_alive and vehicle.vehicle_id not in self._deads:
-                self._deads.append(vehicle.vehicle_id)
-                dest_x = x - round(icon.width / 2)
-                dest_y = y - round(icon.height / 2)
-                self._image_dead.alpha_composite(icon, dest=(dest_x, dest_y))
-                self._expand_dead_bbox(dest_x, dest_y, icon.size)
+                    dest_x, dest_y = self._resolve_label_position(
+                        raw_dx,
+                        raw_dy,
+                        cw,
+                        ch,
+                        image.width,
+                        image.height,
+                        placed_rects,
+                        overlap_step,
+                    )
+                    placed_rects.append(
+                        (dest_x, dest_y, dest_x + cw, dest_y + ch)
+                    )
+                    image.alpha_composite(
+                        cropped_holder,
+                        dest=(dest_x, dest_y),
+                    )
 
             image.alpha_composite(
                 icon,
@@ -473,7 +529,11 @@ class LayerShipBase(LayerBase):
 
         orig_w, orig_h = holder.size
         icon_size = max(1, self._renderer.px(20))
-        need_w = max(holder.width, len(ac_key) * icon_size) if ac_key else holder.width
+        need_w = (
+            max(holder.width, len(ac_key) * icon_size + max(2, self._renderer.px(2)))
+            if ac_key
+            else holder.width
+        )
         need_h = (
             max(holder.height, c_y_pos + icon_size + max(2, self._renderer.px(2)))
             if ac_key
@@ -536,8 +596,7 @@ class LayerShipBase(LayerBase):
                 c_image = self._consumable_cache[cache_key]
                 self._consumable_cache.move_to_end(cache_key)
                 if c_image is not None:
-                    x = int(image.width / 2 - c_image.width / 2)
-                    image.alpha_composite(c_image, (x, y))
+                    self._composite_centered_row(image, c_image, y)
             else:
                 icon_size = max(1, self._renderer.px(20))
                 c_icons_holder = Image.new(
@@ -588,24 +647,37 @@ class LayerShipBase(LayerBase):
                         (0, 0, x_pos, icon_size)
                     )
                     self._consumable_cache[cache_key] = c_icons_holder
-                    image.alpha_composite(
-                        c_icons_holder,
-                        (int(image.width / 2 - c_icons_holder.width / 2), y),
-                    )
+                    self._composite_centered_row(image, c_icons_holder, y)
                 else:
                     self._consumable_cache[cache_key] = None
                 if len(self._consumable_cache) > _CONSUMABLE_CACHE_MAX:
                     self._consumable_cache.popitem(last=False)
 
+    @staticmethod
+    def _composite_centered_row(
+        target: Image.Image, row: Image.Image, y: int
+    ) -> None:
+        if y >= target.height or y + row.height <= 0:
+            return
+        x = int(target.width / 2 - row.width / 2)
+        src_x = max(0, -x)
+        src_y = max(0, -y)
+        dst_x = max(0, x)
+        dst_y = max(0, y)
+        if dst_x >= target.width or src_x >= row.width:
+            return
+        target.alpha_composite(row, dest=(dst_x, dst_y), source=(src_x, src_y))
+
+    @staticmethod
     @lru_cache(maxsize=256)
     def _ship_icon_name(
-        self,
         is_alive: bool,
         is_visible: bool,
         species: str,
         relation: int,
         is_in_view_range: bool,
         visibility_flag: int,
+        dual_mode: bool = False,
     ) -> str:
         relation_str = RELATION_NORMAL_STR.get(relation, "enemy")
         filename_parts: list[str] = []
@@ -621,7 +693,7 @@ class LayerShipBase(LayerBase):
 
             if not state[0]:
                 filename_parts.append("dead")
-            elif self._renderer.dual_mode:
+            elif dual_mode:
                 filename_parts.append(relation_str)
             elif state == (True, True, False):
                 filename_parts.append(relation_str)
@@ -636,17 +708,27 @@ class LayerShipBase(LayerBase):
         filename = "_".join(filename_parts)
         return f"{filename}.png"
 
-    @lru_cache(maxsize=4096)
     def _get_rotated_ship_icon(
         self, icon_name: str, angle: float
     ) -> Optional[Image.Image]:
+        key = (icon_name, angle)
+        if key in self._rotated_icon_cache:
+            self._rotated_icon_cache.move_to_end(key)
+            return self._rotated_icon_cache[key]
+
         icon = self.load_image_fallback(
             [icon_name, "Cruiser_enemy.png", "Cruiser_ally.png"],
             path="ship_icons",
         )
-        if icon is None:
-            return None
-        return icon.rotate(angle, Image.Resampling.BICUBIC, expand=True)
+        rotated = (
+            icon.rotate(angle, Image.Resampling.BICUBIC, expand=True)
+            if icon is not None
+            else None
+        )
+        self._rotated_icon_cache[key] = rotated
+        if len(self._rotated_icon_cache) > _ROTATED_ICON_CACHE_MAX:
+            self._rotated_icon_cache.popitem(last=False)
+        return rotated
 
     def _ship_icon(
         self,
@@ -657,19 +739,7 @@ class LayerShipBase(LayerBase):
         is_in_view_range: bool,
         visibility_flag: int,
     ) -> Optional[Image.Image]:
-        """Returns an image associated with ship's state.
-
-        Args:
-            is_alive (bool): Ship's status.
-            is_visible (bool): Ship's visibility.
-            species (str): Ship's type.
-            relation (int): Ship's relation to player.
-            not_in_range (bool): If the ship is in player's render range.
-            visibility_flag (int): Integer representing status of various detection reasons.
-
-        Returns:
-            Image.Image: An icon associated with the ship's state.
-        """
+        """Returns an image associated with ship's state."""
         filename = self._ship_icon_name(
             is_alive,
             is_visible,
@@ -677,6 +747,7 @@ class LayerShipBase(LayerBase):
             relation,
             is_in_view_range,
             visibility_flag,
+            self._renderer.dual_mode,
         )
         return self.load_image_fallback(
             [filename, "Cruiser_enemy.png", "Cruiser_ally.png"],

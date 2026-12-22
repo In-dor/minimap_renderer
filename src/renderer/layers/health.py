@@ -266,7 +266,13 @@ class LayerHealthBase(LayerBase):
         hp_w, hp_h = self._font.getbbox(hp_max_text)[2:]
         n_w, n_h = self._font.getbbox(ship_label)[2:] if ship_label else (0, 0)
 
-        px = self._renderer.px(CENTER) - round(bg_bar.width / 2)
+        layout = getattr(self._renderer, "layout", None)
+        center_x = (
+            layout.health_center_x
+            if layout is not None and layout.logs and layout.health_center_x > 0
+            else self._renderer.px(CENTER)
+        )
+        px = center_x - round(bg_bar.width / 2)
 
         th = Image.new("RGBA", (bg_bar.width, max(1, hp_h, n_h, hp_c_h)))
         th_draw = ImageDraw.Draw(th)

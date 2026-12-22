@@ -46,7 +46,27 @@ class LayerFragBase(LayerBase):
         self._last_frag_count: int = -1
         self._panel_cache: Optional[Image.Image] = None
         self._panel_pos: Optional[tuple[int, int]] = None
-        self._panel_meta: Optional[tuple[tuple[int, int], bool]] = None
+        self._panel_meta: Optional[tuple[tuple[int, int], bool, int]] = None
+
+    def _layout_bounds(
+        self, canvas_width: int
+    ) -> tuple[int, int, int, int, int]:
+        layout = getattr(self._renderer, "layout", None)
+        if layout is not None and layout.logs and layout.card_w > 0:
+            return (
+                layout.frag_min_y,
+                layout.frag_bottom_y_with_chat,
+                layout.frag_bottom_y_no_chat,
+                layout.frag_right_x,
+                layout.frag_max_w,
+            )
+        return (
+            self._renderer.px(540),
+            self._renderer.px(744),
+            self._renderer.px(838),
+            canvas_width - self._renderer.px(24),
+            max(1, self._renderer.px(516)),
+        )
 
     def draw(self, game_time: int, image: Image.Image):
         """Draws the frags on the image.
@@ -63,16 +83,18 @@ class LayerFragBase(LayerBase):
             return
 
         enable_chat = getattr(self._renderer, "enable_chat", True)
+        min_y, bottom_chat, bottom_no_chat, right_x, max_w = self._layout_bounds(
+            image.width
+        )
         cur_count = len(self._frags)
-        meta = (image.size, enable_chat)
+        meta = (image.size, enable_chat, max_w)
         if cur_count == self._last_frag_count and meta == self._panel_meta:
             if self._panel_cache is not None and self._panel_pos is not None:
                 image.alpha_composite(self._panel_cache, self._panel_pos)
             return
 
         panel = Image.new("RGBA", image.size, (0, 0, 0, 0))
-        y_pos = self._renderer.px(744 if enable_chat else 838)
-        min_y = self._renderer.px(540)
+        y_pos = bottom_chat if enable_chat else bottom_no_chat
         usernames = getattr(self._renderer, "usernames", {})
 
         for frag in reversed(self._frags[-5:]):
@@ -220,13 +242,13 @@ class LayerFragBase(LayerBase):
                 if k_name:
                     line.append((k_name, kd_color))
 
-            built_imgs = list(self.build(line))
+            built_imgs = list(self.build(line, max_w=max_w))
             needed_h = sum(im.height for im in built_imgs)
             if y_pos - needed_h < min_y:
                 break
             for img in built_imgs:
                 y_pos -= img.height
-                x_pos = (panel.width - self._renderer.px(24)) - img.width
+                x_pos = right_x - img.width
                 panel.alpha_composite(img, (x_pos, y_pos))
 
         bbox = panel.getbbox()
@@ -264,15 +286,27 @@ class LayerFragBase(LayerBase):
             return icon.resize((nw, nh), Image.Resampling.LANCZOS)
         return icon
 
-    def build(self, line: list[Union[int, str, Image.Image]]):
+    def build(
+        self,
+        line: list[Union[int, str, Image.Image]],
+        max_w: Optional[int] = None,
+    ):
         """Builds the line or loads it from the cache.
 
         Args:
             line (list[Union[int, str, Image.Image]]): The line.
+            max_w (Optional[int]): Maximum horizontal width in pixels.
 
         Returns:
             _type_: The image of the line.
         """
+        if max_w is None:
+            layout = getattr(self._renderer, "layout", None)
+            max_w = (
+                layout.frag_max_w
+                if layout is not None and layout.logs and layout.frag_max_w > 0
+                else max(1, self._renderer.px(516))
+            )
 
         parts: dict[int, list] = {}
         total_width = 0
@@ -299,27 +333,27 @@ class LayerFragBase(LayerBase):
                 case "after":
                     idx += 1
 
-        is_long = total_width > self._renderer.px(516)
+        is_long = total_width > max_w
 
         part_a = parts.get(0, [])
         part_b = parts.get(1, [])
 
         if not is_long:
             part_a.extend(part_b)
-            yield self._part_to_image(part_a)
+            yield self._part_to_image(part_a, max_w)
         else:
             for part in [part_b, part_a]:
-                yield self._part_to_image(part)
+                yield self._part_to_image(part, max_w)
         return
 
-    def _part_to_image(self, part):
-        line_key = self._hash(part)
+    def _part_to_image(self, part, max_w: int):
+        line_key = (max_w, self._hash(part))
 
         if line_key in self._generated_lines:
             return self._generated_lines[line_key]
 
         line_h = self._renderer.px(19)
-        base = Image.new("RGBA", (self._renderer.px(516), line_h))
+        base = Image.new("RGBA", (max(1, max_w), line_h))
         base_draw = ImageDraw.Draw(base)
         pos_x = 0
 

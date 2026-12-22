@@ -38,8 +38,23 @@ class LayerScoreBase(LayerBase):
         self._timers_font = self._renderer.resman.load_font(
             filename="warhelios_bold.ttf", size=17
         )
-        self._base = Image.new("RGBA", self._renderer.xy((714, 60)))
-        self._timers_base = Image.new("RGBA", self._renderer.xy((40, 48)))
+        layout = getattr(self._renderer, "layout", None)
+        if layout is not None:
+            score_w = layout.score_w
+            score_h = layout.header_h
+            self._score_pos = (layout.score_x, 0)
+            self._ttw_pos = (layout.ttw_x, 0)
+            ttw_w = layout.ttw_w
+        else:
+            score_w, score_h = self._renderer.xy((714, 60))
+            self._score_pos = self._renderer.xy((40, 0))
+            self._ttw_pos = self._renderer.xy((757, 0))
+            ttw_w = self._renderer.px(40)
+
+        self._base = Image.new("RGBA", (max(1, score_w), max(1, score_h)))
+        self._timers_base = Image.new(
+            "RGBA", (max(1, ttw_w), max(1, self._renderer.px(48)))
+        )
         draw = ImageDraw.Draw(self._timers_base)
         draw.text(
             self._renderer.xy(ALLY_TIMER_POS),
@@ -285,7 +300,7 @@ class LayerScoreBase(LayerBase):
         )
         base = Image.alpha_composite(base, fleet_strip)
 
-        image.alpha_composite(base, self._renderer.xy((40, 0)))
+        image.alpha_composite(base, self._score_pos)
 
         ttw = evt.evt_times_to_win
         if ttw is None:
@@ -325,7 +340,7 @@ class LayerScoreBase(LayerBase):
             self._timers_font,
             anchor="lm",
         )
-        image.alpha_composite(timers_base, self._renderer.xy((757, 0)))
+        image.alpha_composite(timers_base, self._ttw_pos)
 
     def _draw_tag(
         self,

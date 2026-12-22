@@ -1,33 +1,81 @@
+from typing import Optional
+
 from renderer.data import ReplayData
 
 
 class ConsumableManager:
+    """Tracks active ship consumables using absolute expiry timestamps."""
+
     def __init__(self, replay_data: list[ReplayData]) -> None:
         self.replay_data = replay_data
-        self.active_consumables = {}
+        # ship_id -> {consumable_id: expire_at_game_time}
+        self.active_consumables: dict[int, dict[int, int]] = {}
+        self._last_time: Optional[int] = None
 
-    def update(self, game_time: int):
-        consumables = {}
+    def _expire(self, game_time: int) -> None:
+        for sid in list(self.active_consumables.keys()):
+            acs = self.active_consumables[sid]
+            for cid in list(acs.keys()):
+                if game_time >= acs[cid]:
+                    acs.pop(cid, None)
+            if not acs:
+                self.active_consumables.pop(sid, None)
+
+    def interrupt(self, ship_id: int, cid: int) -> None:
+        """Immediately ends an active consumable for ``ship_id``."""
+        acs = self.active_consumables.get(ship_id)
+        if not acs:
+            return
+        acs.pop(cid, None)
+        if not acs:
+            self.active_consumables.pop(ship_id, None)
+
+    def update(self, game_time: int) -> None:
+        self._last_time = game_time
+        self._expire(game_time)
+
+        consumables: dict[int, list] = {}
+        dead_ships: set[int] = set()
+        consumable_ends: list = []
 
         for replay_data in self.replay_data:
-            consumables.update(replay_data.events[game_time].evt_consumable)
+            evt = replay_data.events.get(game_time)
+            if evt is None:
+                continue
+            for sid, items in (evt.evt_consumable or {}).items():
+                if items:
+                    consumables.setdefault(sid, []).extend(items)
+            for vid, vehicle in (evt.evt_vehicle or {}).items():
+                if not vehicle.is_alive:
+                    dead_ships.add(vid)
+            ends = getattr(evt, "evt_consumable_ends", None)
+            if ends:
+                consumable_ends.extend(ends)
 
-        for consumable in consumables.values():
-            for player_consumable in consumable:
+        for items in consumables.values():
+            for player_consumable in items:
+                if player_consumable.ship_id in dead_ships:
+                    continue
                 acs = self.active_consumables.setdefault(
                     player_consumable.ship_id, {}
                 )
-                acs[player_consumable.consumable_id] = round(
-                    player_consumable.duration
-                )
+                duration_sec = max(1, round(player_consumable.duration))
+                acs[player_consumable.consumable_id] = game_time + duration_sec
 
-    def tick(self):
-        for apcs in list(self.active_consumables.keys()):
-            for apc in list(self.active_consumables[apcs]):
-                if self.active_consumables[apcs][apc] > 0:
-                    self.active_consumables[apcs][apc] -= 1
-                else:
-                    self.active_consumables[apcs].pop(apc)
+        for end_ev in consumable_ends:
+            if isinstance(end_ev, tuple) and len(end_ev) >= 2:
+                self.interrupt(end_ev[0], end_ev[1])
+            elif hasattr(end_ev, "ship_id") and hasattr(end_ev, "consumable_id"):
+                self.interrupt(end_ev.ship_id, end_ev.consumable_id)
 
-                    if not self.active_consumables[apcs]:
-                        self.active_consumables.pop(apcs)
+        for sid in dead_ships:
+            self.active_consumables.pop(sid, None)
+
+    def tick(self, game_time: Optional[int] = None) -> None:
+        """Backward-compatible expiry hook.
+
+        Expiry is driven by absolute timestamps in ``update(game_time)``.
+        Passing ``game_time`` explicitly prunes entries with ``game_time >= expire_at``.
+        """
+        if game_time is not None:
+            self._expire(game_time)

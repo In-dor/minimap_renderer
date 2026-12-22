@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from typing import Optional
 from PIL import Image, ImageDraw
 from renderer.base import LayerBase
@@ -5,7 +6,8 @@ from renderer.render import Renderer
 from renderer.const import COLORS_NORMAL, RELATION_NORMAL_STR
 from renderer.utils import replace_color
 from renderer.data import ReplayData
-from functools import lru_cache
+
+_PROGRESS_CACHE_MAX = 256
 
 
 class LayerCaptureBase(LayerBase):
@@ -33,6 +35,9 @@ class LayerCaptureBase(LayerBase):
         self._generated_caps: dict[
             int, tuple[Image.Image, tuple[int, int], int]
         ] = {}
+        self._progress_cache: OrderedDict[
+            tuple[str, str, float], Optional[Image.Image]
+        ] = OrderedDict()
 
     def draw(self, game_time: int, image: Image.Image):
         """Draws the capture area on the minimap image.
@@ -144,26 +149,23 @@ class LayerCaptureBase(LayerBase):
             [filename, "cap_neutral.png"], size=size, readonly=False
         )
 
-    @lru_cache
     def _get_progress(
         self, from_color: str, to_color: str, percent: float
     ) -> Optional[Image.Image]:
-        """Gets the diamond progress `bar` from the resources and properly
-        color it depending from the colors and percentage provided.
+        """Gets the diamond progress indicator colored by team and quantized percent."""
+        clamped = round(max(0.0, min(1.0, float(percent))), 2)
+        cache_key = (from_color, to_color, clamped)
+        if cache_key in self._progress_cache:
+            self._progress_cache.move_to_end(cache_key)
+            return self._progress_cache[cache_key]
 
-        Args:
-            from_color (str): From color.
-            to_color (str): To color.
-            percent (float): Percentage of the progress. 0.0 to 1.0
-
-        Returns:
-            Optional[Image.Image]: Diamond progress `bar` image.
-        """
         pd = self.load_image_fallback(["cap_invaded.png"])
         if pd is None:
+            self._progress_cache[cache_key] = None
+            if len(self._progress_cache) > _PROGRESS_CACHE_MAX:
+                self._progress_cache.popitem(last=False)
             return None
 
-        clamped = max(0.0, min(1.0, float(percent)))
         bg_diamond = replace_color(pd, "#000000", from_color)
         fg_diamond = replace_color(pd, "#000000", to_color)
         mask = Image.new("L", pd.size, 0)
@@ -178,4 +180,7 @@ class LayerCaptureBase(LayerBase):
             fill=255,
         )
         bg_diamond.paste(fg_diamond, mask=mask)
+        self._progress_cache[cache_key] = bg_diamond
+        if len(self._progress_cache) > _PROGRESS_CACHE_MAX:
+            self._progress_cache.popitem(last=False)
         return bg_diamond

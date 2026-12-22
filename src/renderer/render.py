@@ -5,6 +5,7 @@ import os
 from queue import Empty, Full, LifoQueue, Queue
 import re
 import subprocess
+import sys
 from threading import Event, Thread
 from typing import Any, Callable, Optional, Type, Union
 from importlib import import_module
@@ -12,12 +13,22 @@ from renderer.base import LayerBase, load_image_fallback
 
 from renderer.const import COLORS_NORMAL, LAYERS, MAP_NAMES, TIER_ROMAN
 from renderer.data import ReplayData
+from renderer.layout import (
+    BASE_RESOLUTION_HUD,
+    BASE_RESOLUTION_NO_HUD,
+    DEFAULT_RESOLUTION_16_9,
+    LayoutMetrics,
+)
 from renderer.utils import draw_grid, LOGGER
 from renderer.resman import ResourceManager
 from renderer.conman import ConsumableManager
 from renderer.exceptions import MapLoadError, MapManifestLoadError
 from renderer.shipbuilder import ShipBuilder
-from renderer.temporal import interpolate_events, native_timeline
+from renderer.temporal import (
+    interpolate_events,
+    native_timeline,
+    native_timeline_frame_count,
+)
 from PIL import Image, ImageDraw
 from imageio_ffmpeg import get_ffmpeg_exe, write_frames
 from tqdm import tqdm
@@ -26,10 +37,10 @@ Number = Union[int, float]
 INTERPOLATION_MODES = ("native", "blend", "motion", "duplicate")
 ENCODER_MODES = ("auto", "cpu", "nvenc", "qsv", "vaapi", "amf")
 VIDEO_CODECS = ("h264", "h265", "av1")
-CPU_ENCODERS = {
-    "h264": "libx264",
-    "h265": "libx265",
-    "av1": "libaom-av1",
+CPU_ENCODERS: dict[str, tuple[str, ...]] = {
+    "h264": ("libx264",),
+    "h265": ("libx265",),
+    "av1": ("libsvtav1", "libaom-av1"),
 }
 HARDWARE_ENCODERS = {
     "nvenc": {
@@ -58,6 +69,7 @@ HARDWARE_ENCODERS = {
     },
 }
 _WRITER_STOP = object()
+_LAST_PROBE_ERRORS: dict[str, str] = {}
 
 
 def _encoder_params(
@@ -70,6 +82,9 @@ def _encoder_params(
         return ["-crf", str(qp)]
     if codec == "libx265":
         return ["-preset", "medium", "-crf", str(qp)]
+    if codec == "libsvtav1":
+        av1_crf = max(14, min(63, round(60 - quality * 4.5)))
+        return ["-preset", "8", "-crf", str(av1_crf)]
     if codec == "libaom-av1":
         av1_crf = max(14, min(63, round(60 - quality * 4.5)))
         return [
@@ -99,6 +114,52 @@ def _codec_output_params(video_codec: str) -> list[str]:
     return ["-tag:v", "av01"]
 
 
+@lru_cache(maxsize=4)
+def _get_available_ffmpeg_encoders(ffmpeg_exe: str) -> Optional[frozenset[str]]:
+    """Queries and caches the set of video encoders compiled into ``ffmpeg_exe``."""
+    try:
+        result = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        LOGGER.debug("Failed to query FFmpeg encoders: %s", exc)
+        return None
+    if result.returncode != 0:
+        return None
+    stdout_raw = getattr(result, "stdout", b"") or b""
+    text = (
+        stdout_raw.decode("utf-8", errors="replace")
+        if isinstance(stdout_raw, bytes)
+        else str(stdout_raw)
+    )
+    encoders: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped.startswith("V"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and len(parts[0]) == 6:
+            encoders.add(parts[1])
+    return frozenset(encoders) if encoders else None
+
+
+def _summarize_probe_stderr(stderr_raw: Any, returncode: int) -> str:
+    if isinstance(stderr_raw, bytes):
+        stderr_text = stderr_raw.decode("utf-8", errors="replace")
+    elif stderr_raw:
+        stderr_text = str(stderr_raw)
+    else:
+        stderr_text = ""
+    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
+    if lines:
+        return " | ".join(lines[-2:])[:240]
+    return f"exit code {returncode}"
+
+
 @lru_cache(maxsize=None)
 def _probe_video_encoder(
     codec: str,
@@ -106,8 +167,9 @@ def _probe_video_encoder(
     size: tuple[int, int],
     vaapi_device: Optional[str] = None,
 ) -> bool:
+    ffmpeg_exe = get_ffmpeg_exe()
     command = [
-        get_ffmpeg_exe(),
+        ffmpeg_exe,
         "-hide_banner",
         "-loglevel",
         "error",
@@ -152,19 +214,38 @@ def _probe_video_encoder(
             command,
             input=bytes(size[0] * size[1] * 3),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=15,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        _LAST_PROBE_ERRORS[codec] = str(exc)[:240]
+        LOGGER.debug("Encoder probe failed for %s (%s): %s", codec, video_codec, exc)
         return False
-    return result.returncode == 0
+    if result.returncode == 0:
+        _LAST_PROBE_ERRORS.pop(codec, None)
+        return True
+    tail = _summarize_probe_stderr(getattr(result, "stderr", b""), result.returncode)
+    _LAST_PROBE_ERRORS[codec] = tail
+    LOGGER.debug("Encoder probe failed for %s (%s): %s", codec, video_codec, tail)
+    return False
+
+
+def _format_probe_diagnostics(tried_codecs: list[str]) -> str:
+    parts = [
+        f"{codec}: {_LAST_PROBE_ERRORS[codec]}"
+        for codec in tried_codecs
+        if codec in _LAST_PROBE_ERRORS
+    ]
+    if not parts:
+        return ""
+    return f" [diagnostics: {'; '.join(parts[-4:])}]"
 
 
 def select_video_encoder(
     encoder: str,
     video_codec: str = "h264",
-    size: tuple[int, int] = (1920, 1200),
+    size: tuple[int, int] = DEFAULT_RESOLUTION_16_9,
 ) -> tuple[str, str]:
     if encoder not in ENCODER_MODES:
         raise ValueError(
@@ -175,13 +256,28 @@ def select_video_encoder(
             "codec must be one of: " f"{', '.join(VIDEO_CODECS)}"
         )
 
-    candidates = HARDWARE_ENCODERS if encoder == "auto" else (
-        () if encoder == "cpu" else (encoder,)
-    )
+    compiled = _get_available_ffmpeg_encoders(get_ffmpeg_exe())
+    if encoder == "auto":
+        candidates = tuple(
+            name
+            for name in HARDWARE_ENCODERS
+            if not (sys.platform == "win32" and name == "vaapi")
+        )
+    elif encoder == "cpu":
+        candidates = ()
+    else:
+        candidates = (encoder,)
+
+    tried: list[str] = []
     for candidate in candidates:
         config = HARDWARE_ENCODERS[candidate]
         codec = config[video_codec]
         label = config["label"]
+        tried.append(codec)
+        if compiled is not None and codec not in compiled:
+            _LAST_PROBE_ERRORS[codec] = "not compiled in FFmpeg"
+            LOGGER.debug("Skipping %s (%s): not compiled in FFmpeg", label, codec)
+            continue
         if candidate == "vaapi":
             available = _probe_video_encoder(
                 codec,
@@ -195,19 +291,26 @@ def select_video_encoder(
             return codec, f"{label} ({codec})"
 
     if encoder in ("auto", "cpu"):
-        codec = CPU_ENCODERS[video_codec]
-        if _probe_video_encoder(codec, video_codec, size):
-            label = "CPU fallback" if encoder == "auto" else "CPU"
-            return codec, f"{label} ({codec})"
+        for codec in CPU_ENCODERS[video_codec]:
+            tried.append(codec)
+            if compiled is not None and codec not in compiled:
+                _LAST_PROBE_ERRORS[codec] = "not compiled in FFmpeg"
+                LOGGER.debug("Skipping CPU encoder %s: not compiled in FFmpeg", codec)
+                continue
+            if _probe_video_encoder(codec, video_codec, size):
+                label = "CPU fallback" if encoder == "auto" else "CPU"
+                return codec, f"{label} ({codec})"
+        diag = _format_probe_diagnostics(tried)
         raise RuntimeError(
-            f"no usable {video_codec.upper()} encoder is available in FFmpeg"
+            f"no usable {video_codec.upper()} encoder is available in FFmpeg{diag}"
         )
     config = HARDWARE_ENCODERS[encoder]
     codec = config[video_codec]
     label = config["label"]
+    diag = _format_probe_diagnostics(tried)
     raise RuntimeError(
         f"{label} {video_codec.upper()} encoder ({codec}) is not available; "
-        "check the GPU device and driver, or use --encoder auto"
+        f"check the GPU device and driver, or use --encoder auto{diag}"
     )
 
 
@@ -365,6 +468,8 @@ class RendererBase:
     resman: ResourceManager
     logs: bool
     conman: ConsumableManager
+    layout: Optional[LayoutMetrics]
+    current_battle_time: int
 
     def __init__(self, replay_data: ReplayData) -> None:
         self.replay_data: ReplayData = replay_data
@@ -373,6 +478,8 @@ class RendererBase:
         self.render_scale = 1.0
         self.frame_delta = 1.0
         self.map_origin = (40, 90)
+        self.layout: Optional[LayoutMetrics] = None
+        self.current_battle_time: int = 0
 
     def px(self, value: Number) -> int:
         return round(value * self.render_scale)
@@ -381,20 +488,23 @@ class RendererBase:
         return self.px(xy[0]), self.px(xy[1])
 
     def _configure_resolution(
-        self, resolution: Optional[tuple[int, int]]
+        self,
+        resolution: Optional[tuple[int, int]],
+        bottom_bar_h: int = 0,
     ) -> None:
-        base_size = (1360, 850) if getattr(self, "logs", False) else (800, 850)
+        logs = bool(getattr(self, "logs", False))
+        base_size = BASE_RESOLUTION_HUD if logs else BASE_RESOLUTION_NO_HUD
         target_size = resolution or base_size
-        if any(value <= 0 for value in target_size):
-            raise ValueError("resolution dimensions must be greater than 0")
-        if target_size[0] * base_size[1] != target_size[1] * base_size[0]:
-            raise ValueError(
-                "resolution must preserve the native "
-                f"{base_size[0]}:{base_size[1]} aspect ratio"
-            )
-        self.render_scale = target_size[0] / base_size[0]
+        layout = LayoutMetrics.from_size(
+            target_size[0],
+            target_size[1],
+            logs=logs,
+            bottom_bar_h=bottom_bar_h,
+        )
+        self.layout = layout
+        self.render_scale = layout.render_scale
         self.output_size = target_size
-        self.map_origin = self.xy((40, 90))
+        self.map_origin = layout.map_origin
         self.resman.set_render_scale(self.render_scale)
 
     def get_writer(
@@ -514,9 +624,29 @@ class RendererBase:
         path = f"spaces.{map_name}"
 
         try:
-            map_legends = self.resman.load_image("minimap_grid_legends.png")
-            map_land = self.resman.load_image("minimap.png", path=path)
-            map_water = self.resman.load_image("minimap_water.png", path=path)
+            layout = self.layout
+            if layout is None:
+                layout = LayoutMetrics.from_size(
+                    self.output_size[0],
+                    self.output_size[1],
+                    logs=bool(getattr(self, "logs", False)),
+                )
+                self.layout = layout
+
+            map_legends = self.resman.load_image(
+                "minimap_grid_legends.png",
+                size=(layout.left_pane_w, layout.left_pane_w),
+            )
+            map_land = self.resman.load_image(
+                "minimap.png",
+                path=path,
+                size=(layout.minimap_size, layout.minimap_size),
+            )
+            map_water = self.resman.load_image(
+                "minimap_water.png",
+                path=path,
+                size=(layout.minimap_size, layout.minimap_size),
+            )
             size = self.output_size
 
             self.bg_color = map_water.getpixel((10, 10))
@@ -524,24 +654,24 @@ class RendererBase:
             bg_g = max(14, min(36, round(self.bg_color[1] * 0.35 + 11)))
             bg_b = max(24, min(52, round(self.bg_color[2] * 0.35 + 18)))
 
-            # Build deep-sea tactical canvas without 16:10 stretching of square water
+            # Build deep-sea tactical canvas without stretching square water
             self.minimap_bg = Image.new("RGBA", size, (bg_r, bg_g, bg_b, 255))
             bg_overlay = Image.new("RGBA", size, (0, 0, 0, 0))
             bg_draw = ImageDraw.Draw(bg_overlay)
             # Subtle top score/timer header strip cleanly above 1-10 grid labels
             bg_draw.rectangle(
-                [(0, 0), (self.px(800), self.px(60))],
+                [(0, 0), (layout.left_pane_w, layout.header_h)],
                 fill=(max(4, bg_r - 2), max(10, bg_g - 3), max(18, bg_b - 4), 215),
             )
             bg_draw.line(
-                [(0, self.px(60)), (self.px(800), self.px(60))],
+                [(0, layout.header_h), (layout.left_pane_w, layout.header_h)],
                 fill=(66, 118, 164, 110),
                 width=max(1, self.px(1)),
             )
             # Subtle minimap frame outline
             mx0 = self.map_origin[0] - max(1, self.px(1))
             my0 = self.map_origin[1] - max(1, self.px(1))
-            mx1 = self.map_origin[0] + self.minimap_size
+            mx1 = min(size[0] - 1, self.map_origin[0] + self.minimap_size)
             my1 = min(size[1] - 1, self.map_origin[1] + self.minimap_size)
             bg_draw.rectangle(
                 [(mx0, my0), (mx1, my1)],
@@ -549,16 +679,13 @@ class RendererBase:
                 width=max(1, self.px(1)),
             )
 
-            if size[0] >= self.px(1360):
+            if layout.logs and layout.card_w > 0:
                 self._draw_hud_cards(bg_overlay, bg_draw)
 
             self.minimap_bg = Image.alpha_composite(self.minimap_bg, bg_overlay)
             self.minimap_bg.alpha_composite(
                 map_legends,
-                (
-                    0,
-                    self.px(50),
-                ),
+                (0, layout.legend_y),
             )
 
             map_water = Image.alpha_composite(
@@ -573,16 +700,19 @@ class RendererBase:
         self, overlay: Image.Image, draw: ImageDraw.ImageDraw
     ) -> None:
         """Draws translucent deep-sea tactical cards for the right HUD column."""
+        layout = self.layout
+        if layout is None or not layout.logs or layout.card_w <= 0:
+            return
         card_fill = (11, 24, 40, 214)
         card_outline = (74, 134, 184, 150)
         divider_color = (64, 116, 162, 110)
         radius = max(4, self.px(10))
         border_w = max(1, self.px(1))
-        x0, x1 = self.px(806), self.px(1350)
+        x0, x1 = layout.card_x0, layout.card_x1
 
         # Card 1: Match Meta & Header
         draw.rounded_rectangle(
-            [(x0, self.px(10)), (x1, self.px(122))],
+            [(x0, layout.card1_y0), (x1, layout.card1_y1)],
             radius=radius,
             fill=card_fill,
             outline=card_outline,
@@ -590,25 +720,28 @@ class RendererBase:
         )
         # Card 2: Ship Status, Counters & Ribbons/Achievements
         draw.rounded_rectangle(
-            [(x0, self.px(132)), (x1, self.px(508))],
+            [(x0, layout.card2_y0), (x1, layout.card2_y1)],
             radius=radius,
             fill=card_fill,
             outline=card_outline,
             width=border_w,
         )
         draw.line(
-            [self.xy((1090, 144)), self.xy((1090, 236))],
+            [(layout.c2_div_x, layout.c2_div_y0), (layout.c2_div_x, layout.c2_div_y1)],
             fill=divider_color,
             width=border_w,
         )
         draw.line(
-            [self.xy((820, 247)), self.xy((1336, 247))],
+            [
+                (layout.card_inner_x0, layout.c2_hdiv_y),
+                (layout.card_inner_x1, layout.c2_hdiv_y),
+            ],
             fill=divider_color,
             width=border_w,
         )
         # Card 3: Kill Feed & Battle Chat
         draw.rounded_rectangle(
-            [(x0, self.px(518)), (x1, self.px(844))],
+            [(x0, layout.card3_y0), (x1, layout.card3_y1)],
             radius=radius,
             fill=card_fill,
             outline=card_outline,
@@ -616,14 +749,17 @@ class RendererBase:
         )
         label_font = self.resman.load_font("warhelios_bold.ttf", size=10)
         draw.text(
-            self.xy((820, 523)),
+            (layout.card_inner_x0, layout.frag_label_y),
             "KILL FEED",
             fill=(124, 158, 192, 220),
             font=label_font,
         )
         if getattr(self, "enable_chat", True):
             draw.line(
-                [self.xy((820, 746)), self.xy((1336, 746))],
+                [
+                    (layout.card_inner_x0, layout.chat_div_y),
+                    (layout.card_inner_x1, layout.chat_div_y),
+                ],
                 fill=divider_color,
                 width=border_w,
             )
@@ -704,7 +840,8 @@ class RendererBase:
 
     def _draw_header(self, image: Image.Image):
         """Draws the tactical match metadata header into Card 1."""
-        if image.width < self.px(1360):
+        layout = self.layout
+        if layout is None or not layout.logs or layout.card_w <= 0:
             return
 
         overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
@@ -714,12 +851,13 @@ class RendererBase:
             target_h = max(1, self.px(76))
             target_w = max(1, round(logo.width * target_h / logo.height))
             compact_logo = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
-            logo_x = self.px(820)
-            logo_y = self.px(10) + max(0, (self.px(112) - target_h) // 2)
+            logo_x = layout.card_inner_x0
+            card1_h = max(1, layout.card1_y1 - layout.card1_y0)
+            logo_y = layout.card1_y0 + max(0, (card1_h - target_h) // 2)
             overlay.alpha_composite(compact_logo, (logo_x, logo_y))
 
-        text_x = self.px(892)
-        right_x = self.px(1336)
+        text_x = layout.card_inner_x0 + self.px(72)
+        right_x = layout.card_inner_x1
         max_w = max(1, right_x - text_x)
 
         mode_badge, cap_style = self._format_battle_mode()
@@ -902,8 +1040,13 @@ class RendererBase:
             raise MapManifestLoadError(
                 f"Invalid minimap_scaling={minimap_scaling!r} for map '{map_name}'"
             )
-        self.minimap_size = self.px(minimap_size)
-        self.minimap_scaling = float(minimap_scaling) * self.render_scale
+        if self.layout is not None:
+            self.minimap_size = self.layout.minimap_size
+        else:
+            self.minimap_size = self.px(minimap_size)
+        self.minimap_scaling = float(minimap_scaling) * (
+            self.minimap_size / float(minimap_size)
+        )
 
     def get_scaled(
         self, xy: tuple[Number, Number], flip_y=True
@@ -1074,6 +1217,7 @@ class RenderDual(RendererBase):
                         last_per = per
                         progress_cb(per)
 
+                self.current_battle_time = int(i)
                 self.conman.update(i)
 
                 minimap_img = self.minimap_fg.copy()
@@ -1101,8 +1245,6 @@ class RenderDual(RendererBase):
 
                 g_plane.draw(i, minimap_img)
                 r_plane.draw(i, minimap_img)
-
-                self.conman.tick()
 
                 if isinstance(video_writer, AsyncFrameWriter):
                     frame_buf = video_writer.get_buffer(
@@ -1297,6 +1439,7 @@ class Renderer(RendererBase):
 
                 layer_building.draw(game_time, minimap_img)
                 layer_ward.draw(game_time, minimap_img)
+                layer_ship.draw_dead(game_time, minimap_img)
                 layer_timer.draw(game_time, minimap_bg)
 
                 if self.logs:
@@ -1313,42 +1456,51 @@ class Renderer(RendererBase):
                 layer_markers.draw(game_time, minimap_img)
                 layer_shot.draw(game_time, minimap_img)
                 layer_torpedo.draw(game_time, minimap_img)
-                layer_ship.draw(game_time, minimap_img)
+                layer_ship.draw(game_time, minimap_img, draw_dead=False)
                 layer_smoke.draw(game_time, minimap_img)
                 layer_plane.draw(game_time, minimap_img)
 
             if interpolation == "native":
                 source_speed = speed if speed is not None else fps
                 self.frame_delta = source_speed / fps
-                timeline = native_timeline(event_keys, fps, source_speed)
-                normal_frame_count = max(
-                    0, ceil((len(event_keys) - 1) * fps / source_speed)
+                timeline = native_timeline(
+                    event_keys, fps, source_speed, include_delta=True
+                )
+                normal_frame_count = native_timeline_frame_count(
+                    event_keys, fps, source_speed
                 )
                 prog = (
                     tqdm(timeline, total=normal_frame_count)
                     if self.use_tqdm
                     else timeline
                 )
-                has_active_interval = False
                 interval_map = Image.new("RGBA", self.minimap_fg.size)
                 interval_output = Image.new("RGBA", self.output_size)
                 interval_version = 0
                 dynamic_map = Image.new("RGBA", self.minimap_fg.size)
 
-                for frame_index, current_key, next_key, alpha, first in prog:
+                for (
+                    frame_index,
+                    current_key,
+                    next_key,
+                    alpha,
+                    first,
+                    frame_delta,
+                ) in prog:
                     update_progress(frame_index, normal_frame_count + 1)
+                    self.frame_delta = frame_delta
+                    self.current_battle_time = int(current_key)
                     if first:
-                        if has_active_interval:
-                            self.conman.tick()
                         self.conman.update(current_key)
-                        has_active_interval = True
 
                     sample_key = ("native", frame_index)
+                    interval_dt = max(1, int(next_key - current_key))
                     self.replay_data.events[sample_key] = interpolate_events(
                         self.replay_data.events[current_key],
                         self.replay_data.events[next_key],
                         alpha,
                         include_transients=first,
+                        dt=interval_dt,
                     )
                     try:
                         if first:
@@ -1376,8 +1528,7 @@ class Renderer(RendererBase):
                     finally:
                         self.replay_data.events.pop(sample_key)
 
-                if has_active_interval:
-                    self.conman.tick()
+                self.current_battle_time = int(last_key)
                 self.conman.update(last_key)
                 update_progress(normal_frame_count, normal_frame_count + 1)
                 minimap_img, minimap_bg = draw_frame(last_key)
@@ -1391,10 +1542,9 @@ class Renderer(RendererBase):
 
             for idx, game_time in enumerate(prog):
                 update_progress(idx, total)
+                self.current_battle_time = int(game_time)
                 self.conman.update(game_time)
                 minimap_img, minimap_bg = draw_frame(game_time)
-
-                self.conman.tick()
 
                 if game_time == last_key:
                     timeline_fps = speed if speed is not None else fps

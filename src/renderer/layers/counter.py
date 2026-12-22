@@ -40,6 +40,15 @@ class LayerCounterBase(LayerBase):
         self._font_com = self._renderer.resman.load_font(
             filename="warhelios_bold.ttf", size=17
         )
+        layout = getattr(self._renderer, "layout", None)
+        if layout is not None and layout.logs and layout.card_w > 0:
+            self._origin_x = layout.counter_x
+            self._origin_y = layout.counter_y
+            self._right_x: Optional[int] = layout.counter_right_x
+        else:
+            self._origin_x = self._renderer.px(X_POS)
+            self._origin_y = self._renderer.px(Y_POS)
+            self._right_x = None
         self._y_positions: list[int] = []
         self._counter_numbers: dict[str, list] = {}
         self._labels_img: Optional[Image.Image] = self._build_labels()
@@ -57,7 +66,7 @@ class LayerCounterBase(LayerBase):
             _, name, filename, icon_y, offset_x = counter
             icon = self.load_image_fallback([filename], path="counter_icons")
             font = self._font_main if name == "DAMAGE" else self._font_com
-            self._y_positions.append(y_pos + self._renderer.px(Y_POS))
+            self._y_positions.append(y_pos + self._origin_y)
             tw, th = font.getbbox(name)[2:]
             icon_x = tw + self._renderer.px(offset_x)
             icon_y_px = self._renderer.px(icon_y)
@@ -87,12 +96,17 @@ class LayerCounterBase(LayerBase):
         """
         if self._labels_img is not None:
             image.alpha_composite(
-                self._labels_img, self._renderer.xy((X_POS, Y_POS))
+                self._labels_img, (self._origin_x, self._origin_y)
             )
 
         events = self._replay_data.events
         damage_maps = events[game_time].evt_damage_maps or {}
         y_positions = list(reversed(self._y_positions))
+        right_x = (
+            self._right_x
+            if self._right_x is not None
+            else (image.width - self._renderer.px(24))
+        )
 
         for counter in COUNTERS:
             (
@@ -107,7 +121,7 @@ class LayerCounterBase(LayerBase):
             if val := self._counter_numbers.get(name, None):
                 l_damage, l_image = val
                 if l_damage == dmg:
-                    x_pos = image.width - l_image.width - self._renderer.px(24)
+                    x_pos = right_x - l_image.width
                     image.alpha_composite(l_image, (x_pos, y_pos))
                     continue
 
@@ -115,7 +129,7 @@ class LayerCounterBase(LayerBase):
             fw, fh = font.getbbox(value)[2:]
             base = Image.new("RGBA", (max(1, fw), max(1, fh)))
             draw = ImageDraw.Draw(base)
-            x_pos = image.width - base.width - self._renderer.px(24)
+            x_pos = right_x - base.width
             draw.text((0, 0), value, COUNTER_COLOR, font)
             self._counter_numbers[name] = [dmg, base.copy()]
             image.alpha_composite(base, (x_pos, y_pos))
