@@ -38,7 +38,7 @@ class _ResolutionAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
-        setattr(namespace, "_resolution_explicit", True)
+        namespace._resolution_explicit = True
 
 
 class _ExplicitInterpolationAction(argparse.Action):
@@ -46,7 +46,7 @@ class _ExplicitInterpolationAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
-        setattr(namespace, "_interpolation_explicit", True)
+        namespace._interpolation_explicit = True
 
 
 def get_package_version() -> str:

@@ -560,24 +560,29 @@ def test_vaapi_probe_binds_device_and_uploads_frames(run, _ffmpeg):
 @patch("renderer.render._probe_video_encoder", return_value=True)
 @patch("renderer.render.write_frames")
 @pytest.mark.parametrize(
-    ("video_codec", "codec", "tag"),
+    ("video_codec", "available_encoders", "codec", "tag"),
     [
-        ("h265", "libx265", "hvc1"),
-        ("av1", "libaom-av1", "av01"),
+        ("h265", frozenset({"libx265"}), "libx265", "hvc1"),
+        ("av1", frozenset({"libsvtav1", "libaom-av1"}), "libsvtav1", "av01"),
+        ("av1", frozenset({"libaom-av1"}), "libaom-av1", "av01"),
     ],
 )
 def test_writer_configures_new_cpu_codecs(
-    write_frames, probe, video_codec, codec, tag
+    write_frames, probe, video_codec, available_encoders, codec, tag
 ):
     renderer = make_renderer()
 
-    renderer.get_writer(
-        "output.mp4",
-        fps=60,
-        quality=8,
-        encoder="cpu",
-        video_codec=video_codec,
-    )
+    with patch(
+        "renderer.render._get_available_ffmpeg_encoders",
+        return_value=available_encoders,
+    ):
+        renderer.get_writer(
+            "output.mp4",
+            fps=60,
+            quality=8,
+            encoder="cpu",
+            video_codec=video_codec,
+        )
 
     kwargs = write_frames.call_args.kwargs
     assert kwargs["codec"] == codec
