@@ -46,7 +46,7 @@
 ### 2. 4-Language 2.4K Post-Battle Review Infographic (`*-report.png`)
 
 <div align="center">
-  <img src="images/battle_report.png" alt="2.4K Post-Battle Review Infographic Preview" width="920">
+  <img src="images/battle_report_en.png" alt="2.4K Post-Battle Review Infographic Preview" width="920">
 </div>
 
 - **Offline 4-Language Support (`zh` / `en` / `ja` / `ko`)**: Bundled lightweight offline UI & game catalogs (zero external `global.mo` required) with overflow-safe typography across all cards.
